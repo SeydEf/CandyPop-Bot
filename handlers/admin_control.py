@@ -7489,9 +7489,7 @@ async def admin_renewal_discount_save_percent(
     if not message.text:
         return
 
-    from utils.formatting import to_english_digits
-
-    clean_text = to_english_digits(message.text.strip())
+    clean_text = persian_to_english_digits(message.text.strip())
 
     if clean_text == "/cancel":
         await state.clear()
@@ -7858,10 +7856,8 @@ async def admin_gdisc_save_amount(message: types.Message, state: FSMContext) -> 
     if not message.text:
         return
 
-    from utils.formatting import to_english_digits
-
     clean_text = (
-        to_english_digits(message.text.strip())
+        persian_to_english_digits(message.text.strip())
         .replace(",", "")
         .replace("،", "")
         .replace(" ", "")
@@ -8068,10 +8064,8 @@ async def admin_gdisc_save_custom_expiry(
     if not message.text:
         return
 
-    from utils.formatting import to_english_digits
-
     clean_text = (
-        to_english_digits(message.text.strip())
+        persian_to_english_digits(message.text.strip())
         .replace(",", "")
         .replace("،", "")
         .replace(" ", "")
@@ -8195,10 +8189,8 @@ async def admin_gdisc_save_max_cap(message: types.Message, state: FSMContext) ->
     if not message.text:
         return
 
-    from utils.formatting import to_english_digits
-
     clean_text = (
-        to_english_digits(message.text.strip())
+        persian_to_english_digits(message.text.strip())
         .replace(",", "")
         .replace("،", "")
         .replace(" ", "")
@@ -8325,10 +8317,8 @@ async def admin_gdisc_save_min_order(message: types.Message, state: FSMContext) 
     if not message.text:
         return
 
-    from utils.formatting import to_english_digits
-
     clean_text = (
-        to_english_digits(message.text.strip())
+        persian_to_english_digits(message.text.strip())
         .replace(",", "")
         .replace("،", "")
         .replace(" ", "")
