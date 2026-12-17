@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, CopyTextButton
 
 from utils.formatting import format_price, to_persian_digits
 
@@ -282,6 +282,16 @@ def card_payment_keyboard(
 ) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="کپی شماره کارت", copy_text=CopyTextButton(text=card_number)
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="کپی مبلغ به ریال", copy_text=CopyTextButton(text=amount)
+                )
+            ],
             [
                 InlineKeyboardButton(
                     text="✅ ارسال رسید پرداختی",

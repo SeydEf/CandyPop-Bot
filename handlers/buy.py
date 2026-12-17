@@ -1378,9 +1378,7 @@ async def buy_card_payment(callback: types.CallbackQuery, state: FSMContext) -> 
 
     await callback.message.edit_text(
         text,
-        reply_markup=card_payment_keyboard(
-            invoice_id, card_number, card_payable_amount
-        ),
+        reply_markup=card_payment_keyboard(invoice_id, card_number, card_payable_rial),
         parse_mode="HTML",
     )
     await callback.answer()
@@ -1418,25 +1416,6 @@ async def _expire_invoice_after(
                 )
         except Exception:
             pass
-
-
-@router.callback_query(F.data.regexp(r"^copy_card_"))
-async def copy_card_number(callback: types.CallbackQuery) -> None:
-    card_config = await get_card_config()
-    card_number = card_config["card_number"]
-    await callback.answer(f"شماره کارت کپی شد: {card_number}", show_alert=True)
-
-
-@router.callback_query(F.data.regexp(r"^copy_amount_"))
-async def copy_amount(callback: types.CallbackQuery) -> None:
-    invoice_id = callback.data.split("_")[-1]
-    invoice = await get_invoice(invoice_id)
-    if invoice:
-        await callback.answer(
-            f"مبلغ قابل پرداخت: {format_price(invoice['amount'])}", show_alert=True
-        )
-    else:
-        await callback.answer("⚠️ فاکتور مورد نظر یافت نشد.", show_alert=True)
 
 
 @router.callback_query(F.data.regexp(r"^paid_"))
