@@ -141,9 +141,7 @@ async def wallet_deposit_preset(
 
     await callback.message.edit_text(
         text,
-        reply_markup=card_payment_keyboard(
-            invoice_id, card_number, card_payable_amount
-        ),
+        reply_markup=card_payment_keyboard(invoice_id, card_number, card_payable_rial),
         parse_mode="HTML",
     )
     await callback.answer()
@@ -317,9 +315,7 @@ async def wallet_deposit_custom_input(
 
     sent_msg = await message.answer(
         text,
-        reply_markup=card_payment_keyboard(
-            invoice_id, card_number, card_payable_amount
-        ),
+        reply_markup=card_payment_keyboard(invoice_id, card_number, card_payable_rial),
         parse_mode="HTML",
     )
     if sent_msg:

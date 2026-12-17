@@ -2203,9 +2203,7 @@ async def renew_card_payment(callback: types.CallbackQuery, state: FSMContext) -
 
     await callback.message.edit_text(
         text,
-        reply_markup=card_payment_keyboard(
-            invoice_id, card_number, card_payable_amount
-        ),
+        reply_markup=card_payment_keyboard(invoice_id, card_number, card_payable_rial),
         parse_mode="HTML",
     )
     await callback.answer()

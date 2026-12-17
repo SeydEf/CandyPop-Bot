@@ -1459,8 +1459,8 @@ async def paid_button(callback: types.CallbackQuery, state: FSMContext) -> None:
     if not overall_enabled or (not photo_enabled and not text_enabled):
         card_config = await get_card_config()
         card_number = card_config["card_number"]
-        amount = invoice["amount"]
-        return_kb = card_payment_keyboard(invoice_id, card_number, amount)
+        amount_rial = invoice["amount"] * 10
+        return_kb = card_payment_keyboard(invoice_id, card_number, amount_rial)
 
         if disabled_action == "alert":
             await callback.answer(disabled_text, show_alert=True)

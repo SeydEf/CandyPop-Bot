@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, CopyTextButton
+from aiogram.types import CopyTextButton, InlineKeyboardButton, InlineKeyboardMarkup
 
 from utils.formatting import format_price, to_persian_digits
 
@@ -278,18 +278,20 @@ def wallet_confirm_keyboard(
 
 
 def card_payment_keyboard(
-    invoice_id: str, card_number: str, amount: int
+    invoice_id: str, card_number: str, amount: int | str
 ) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
                 InlineKeyboardButton(
-                    text="کپی شماره کارت", copy_text=CopyTextButton(text=card_number)
+                    text="کپی شماره کارت",
+                    copy_text=CopyTextButton(text=str(card_number)),
                 )
             ],
             [
                 InlineKeyboardButton(
-                    text="کپی مبلغ به ریال", copy_text=CopyTextButton(text=amount)
+                    text="کپی مبلغ به ریال",
+                    copy_text=CopyTextButton(text=str(amount)),
                 )
             ],
             [
