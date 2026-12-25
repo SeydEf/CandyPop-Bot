@@ -1351,6 +1351,47 @@ async def get_all_user_ids() -> list[int]:
     return [r["tg_id"] for r in rows]
 
 
+async def get_broadcast_user_data() -> tuple[
+    list[int], set[int], set[int], dict[str, int]
+]:
+    db = await get_db()
+    user_rows = await db.execute_fetchall(
+        "SELECT tg_id, test_used FROM users WHERE is_banned = 0"
+    )
+    all_user_ids: list[int] = []
+    test_used_ids: set[int] = set()
+    for row in user_rows:
+        tg_id = int(row["tg_id"])
+        all_user_ids.append(tg_id)
+        if row["test_used"]:
+            test_used_ids.add(tg_id)
+
+    buyer_rows = await db.execute_fetchall(
+        """
+        SELECT DISTINCT tg_id
+        FROM invoices
+        WHERE status = 'approved'
+          AND COALESCE(target_email, '') != 'TOPUP'
+          AND (duration_days > 0 OR data_gb > 0)
+        """
+    )
+    paid_buyer_ids = {int(r["tg_id"]) for r in buyer_rows}
+
+    email_rows = await db.execute_fetchall(
+        """
+        SELECT target_email, tg_id
+        FROM invoices
+        WHERE target_email IS NOT NULL
+          AND target_email != ''
+          AND target_email != 'TOPUP'
+        ORDER BY created_at ASC
+        """
+    )
+    email_to_tg_id = {str(r["target_email"]): int(r["tg_id"]) for r in email_rows}
+
+    return all_user_ids, test_used_ids, paid_buyer_ids, email_to_tg_id
+
+
 async def get_alert_config() -> dict[str, Any]:
     enabled_str = await get_setting("alert_scheduler_enabled", "1") or "1"
     gb_str = await get_setting("alert_min_gb", "2.0") or "2.0"
