@@ -19,6 +19,7 @@ from handlers import (
     admin_control,
     admin_create_sub,
     admin_sub_manage,
+    admin_winback,
     buy,
     guide,
     pricing,
@@ -135,6 +136,7 @@ async def main() -> None:
         admin_create_sub.router,
         admin_broadcast.router,
         admin_channel_posts.router,
+        admin_winback.router,
     )
 
     logger.info(f"Starting {BOT_NAME} Bot...")

@@ -429,6 +429,7 @@ async def _build_discounts_hub_menu() -> InlineKeyboardMarkup:
     from db.models import (
         get_global_discount_config,
         get_renewal_discount_config,
+        get_winback_config,
         is_global_discount_active,
     )
     from services.pricing import get_pricing_config
@@ -441,6 +442,9 @@ async def _build_discounts_hub_menu() -> InlineKeyboardMarkup:
 
     ren_cfg = await get_renewal_discount_config()
     ren_status = "🟢" if ren_cfg.get("enabled", False) else "🔴"
+
+    wb_cfg = await get_winback_config()
+    wb_status = "🟢" if wb_cfg.get("enabled", False) else "🔴"
 
     return InlineKeyboardMarkup(
         inline_keyboard=[
@@ -466,6 +470,12 @@ async def _build_discounts_hub_menu() -> InlineKeyboardMarkup:
                 InlineKeyboardButton(
                     text=f"🔄 تخفیف تمدید اشتراک ({ren_status})",
                     callback_data="admin_renewal_discount_menu",
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text=f"🧲 تخفیف بازگشت مشتری ({wb_status})",
+                    callback_data="admin_winback_menu",
                 ),
             ],
             [
@@ -5000,7 +5010,11 @@ async def admin_discounts_menu(
 
     from db.discounts import list_discount_codes
 
-    codes = await list_discount_codes()
+    codes = [
+        dc
+        for dc in await list_discount_codes()
+        if (dc.get("rules") or {}).get("source") != "winback"
+    ]
 
     text = f"🏷️ <b>مدیریت کدهای تخفیف</b>\n\nتعداد کدهای موجود: {to_persian_digits(len(codes))}\n\n"
 
@@ -5698,8 +5712,16 @@ async def admin_disc_view(callback: types.CallbackQuery, state: FSMContext) -> N
             ],
             [
                 InlineKeyboardButton(
-                    text="🔙 بازگشت به لیست کدهای تخفیف",
-                    callback_data="admin_discounts_menu",
+                    text=(
+                        "🔙 بازگشت به کدهای بازگشت مشتری"
+                        if rules.get("source") == "winback"
+                        else "🔙 بازگشت به لیست کدهای تخفیف"
+                    ),
+                    callback_data=(
+                        "admin_wb_codes"
+                        if rules.get("source") == "winback"
+                        else "admin_discounts_menu"
+                    ),
                 ),
             ],
         ]
@@ -5736,13 +5758,23 @@ async def admin_disc_delete(callback: types.CallbackQuery, state: FSMContext) ->
         return
 
     code = callback.data[len("admin_disc_del_") :]
-    from db.discounts import delete_discount_code
+    from db.discounts import delete_discount_code, get_discount_code
 
+    existing = await get_discount_code(code)
+    is_winback = bool(
+        existing and (existing.get("rules") or {}).get("source") == "winback"
+    )
     deleted = await delete_discount_code(code)
     if deleted:
         await callback.answer(f"✅ کد تخفیف {code} حذف شد.", show_alert=True)
     else:
         await callback.answer("❌ خطا در حذف کد تخفیف.", show_alert=True)
+
+    if is_winback:
+        from handlers.admin_winback import admin_winback_codes_list
+
+        await admin_winback_codes_list(callback, state)
+        return
 
     await admin_discounts_menu(callback, state)
 

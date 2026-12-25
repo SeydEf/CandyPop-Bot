@@ -2390,6 +2390,7 @@ PERMISSION_TITLES: dict[str, str] = {
     "reserve_renewal": "تنظیمات تمدید رزرو شده",
     "discounts": "مدیریت کدهای تخفیف",
     "global_discount": "جشنواره و تخفیف همگانی پلن‌ها",
+    "winback": "تخفیف بازگشت مشتری",
     "test_sub": "تنظیمات اشتراک تست",
     "bulk_gift": "اعمال هدیه همگانی",
     "alerts": "هشدارها و پایش IP",
@@ -2423,6 +2424,7 @@ DEFAULT_ADMIN_PERMISSIONS: dict[str, bool] = {
     "reserve_renewal": True,
     "discounts": True,
     "global_discount": True,
+    "winback": True,
     "test_sub": True,
     "bulk_gift": True,
     "alerts": True,
@@ -3269,3 +3271,269 @@ async def get_bank_sms_stats() -> dict[str, int]:
         "unmatched_count": row["unmatched_count"] or 0,
         "duplicate_count": row["duplicate_count"] or 0,
     }
+
+
+DEFAULT_WINBACK_EXPIRED_MSG = (
+    "🎁 <b>هدیه بازگشت ویژه شما</b>\n\n"
+    "چند روزی است که اشتراک شما به پایان رسیده؛ برای بازگشت سریع‌تر، "
+    "یک کد تخفیف اختصاصی <b>{discount}</b> برایتان آماده کرده‌ایم.\n\n"
+    "🏷 <b>کد تخفیف اختصاصی:</b> <code>{code}</code>\n"
+    "⏳ <b>مهلت استفاده:</b> {hours} ساعت (یک‌بارمصرف)\n\n"
+    "از دکمه‌های زیر برای کپی کد و خرید یا تمدید استفاده کنید."
+)
+
+DEFAULT_WINBACK_TEST_MSG = (
+    "🎁 <b>تخفیف ویژه اولین خرید شما</b>\n\n"
+    "امیدواریم از اشتراک تست رایگان راضی بوده باشید! "
+    "یک کد تخفیف اختصاصی <b>{discount}</b> برای تهیه اشتراک اولتان آماده کرده‌ایم.\n\n"
+    "🏷 <b>کد تخفیف اختصاصی:</b> <code>{code}</code>\n"
+    "⏳ <b>مهلت استفاده:</b> {hours} ساعت (یک‌بارمصرف)\n\n"
+    "کد را کپی کنید و هنگام خرید اشتراک وارد کنید."
+)
+
+
+def default_winback_config() -> dict[str, Any]:
+    return {
+        "enabled": False,
+        "expired": {
+            "enabled": True,
+            "enabled_at": None,
+            "delay_days": 5,
+            "discount_type": "percent",
+            "amount": 15,
+            "validity_hours": 24,
+            "cooldown_days": 30,
+            "message": DEFAULT_WINBACK_EXPIRED_MSG,
+        },
+        "test": {
+            "enabled": True,
+            "enabled_at": None,
+            "delay_hours": 48,
+            "discount_type": "percent",
+            "amount": 15,
+            "validity_hours": 24,
+            "cooldown_days": 30,
+            "message": DEFAULT_WINBACK_TEST_MSG,
+        },
+    }
+
+
+async def get_winback_config() -> dict[str, Any]:
+    cfg = default_winback_config()
+    raw = await get_setting("winback_config", "")
+    if raw:
+        try:
+            saved = json.loads(raw)
+            if isinstance(saved, dict):
+                cfg["enabled"] = bool(saved.get("enabled", False))
+                for sc in ("expired", "test"):
+                    if isinstance(saved.get(sc), dict):
+                        cfg[sc].update(saved[sc])
+        except Exception:
+            pass
+    return cfg
+
+
+async def set_winback_config(cfg: dict[str, Any]) -> dict[str, Any]:
+    prev = await get_winback_config()
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    merged = default_winback_config()
+    merged["enabled"] = bool(cfg.get("enabled", False))
+    for sc in ("expired", "test"):
+        if isinstance(cfg.get(sc), dict):
+            merged[sc].update(cfg[sc])
+        prev_sc = prev[sc]
+        turning_on = (
+            merged["enabled"] and not prev["enabled"] and merged[sc]["enabled"]
+        ) or (merged[sc]["enabled"] and not prev_sc["enabled"])
+        if turning_on and not merged[sc].get("enabled_at"):
+            merged[sc]["enabled_at"] = now_iso
+        elif merged[sc]["enabled"] and not prev_sc["enabled"]:
+            merged[sc]["enabled_at"] = now_iso
+
+    await set_setting("winback_config", json.dumps(merged, ensure_ascii=False))
+    return merged
+
+
+async def reset_winback_config() -> dict[str, Any]:
+    cfg = default_winback_config()
+    await set_setting("winback_config", json.dumps(cfg, ensure_ascii=False))
+    return cfg
+
+
+async def record_winback_expired_user(
+    tg_id: int, expired_at_iso: str, email: str = ""
+) -> None:
+    db = await get_db()
+    await db.execute(
+        """INSERT OR IGNORE INTO winback_tracking (tg_id, last_expired_at, last_email)
+           VALUES (?, ?, ?)""",
+        (tg_id, expired_at_iso, email),
+    )
+    await db.commit()
+
+
+async def clear_winback_expired_users(tg_ids: set[int]) -> None:
+    if not tg_ids:
+        return
+    db = await get_db()
+    placeholders = ",".join("?" for _ in tg_ids)
+    await db.execute(
+        f"DELETE FROM winback_tracking WHERE tg_id IN ({placeholders})",
+        tuple(tg_ids),
+    )
+    await db.commit()
+
+
+async def get_winback_candidates_data() -> dict[str, Any]:
+    db = await get_db()
+
+    tracked_rows = await db.execute_fetchall(
+        "SELECT tg_id, last_expired_at, last_email FROM winback_tracking"
+    )
+    tracked_expired = {
+        int(r["tg_id"]): (str(r["last_expired_at"]), str(r["last_email"] or ""))
+        for r in tracked_rows
+    }
+
+    user_rows = await db.execute_fetchall(
+        "SELECT tg_id, is_banned, test_used, last_test_at FROM users"
+    )
+    banned_ids: set[int] = set()
+    test_users: list[tuple[int, str]] = []
+    for r in user_rows:
+        uid = int(r["tg_id"])
+        if r["is_banned"]:
+            banned_ids.add(uid)
+        elif r["test_used"] and r["last_test_at"]:
+            test_users.append((uid, str(r["last_test_at"])))
+
+    buyer_rows = await db.execute_fetchall(
+        """SELECT DISTINCT tg_id
+           FROM invoices
+           WHERE status = 'approved'
+             AND COALESCE(target_email, '') != 'TOPUP'
+             AND (duration_days > 0 OR data_gb > 0)"""
+    )
+    paid_buyer_ids = {int(r["tg_id"]) for r in buyer_rows}
+
+    log_rows = await db.execute_fetchall(
+        "SELECT tg_id, scenario, trigger_ref, sent_at FROM winback_logs ORDER BY sent_at ASC"
+    )
+    recent_logs: dict[tuple[int, str], tuple[str, set[str]]] = {}
+    for r in log_rows:
+        key = (int(r["tg_id"]), str(r["scenario"]))
+        prev_sent, refs = recent_logs.get(key, ("", set()))
+        sent_at = str(r["sent_at"] or prev_sent)
+        if r["trigger_ref"]:
+            refs.add(str(r["trigger_ref"]))
+        recent_logs[key] = (sent_at, refs)
+
+    return {
+        "tracked_expired": tracked_expired,
+        "banned_ids": banned_ids,
+        "test_users": test_users,
+        "paid_buyer_ids": paid_buyer_ids,
+        "recent_logs": recent_logs,
+    }
+
+
+async def record_winback_log(
+    tg_id: int, scenario: str, code: str, trigger_ref: str
+) -> None:
+    db = await get_db()
+    now_iso = datetime.now(timezone.utc).isoformat()
+    await db.execute(
+        """INSERT INTO winback_logs (tg_id, scenario, code, trigger_ref, sent_at)
+           VALUES (?, ?, ?, ?, ?)""",
+        (tg_id, scenario, code.upper(), trigger_ref, now_iso),
+    )
+    await db.commit()
+
+
+async def list_winback_discount_codes(limit: int = 20) -> list[dict[str, Any]]:
+    all_codes = await list_discount_codes()
+    wb_codes = [
+        dc for dc in all_codes if (dc.get("rules") or {}).get("source") == "winback"
+    ]
+    return wb_codes[:limit]
+
+
+async def get_winback_stats() -> dict[str, int]:
+    db = await get_db()
+    rows = await db.execute_fetchall(
+        """
+        SELECT
+            w.scenario,
+            COUNT(*) AS sent_count,
+            SUM(
+                CASE
+                    WHEN COALESCE(d.used_count, 0) > 0
+                      OR EXISTS (
+                          SELECT 1 FROM invoices i
+                          WHERE i.status = 'approved'
+                            AND UPPER(COALESCE(i.discount_code, '')) = w.code
+                      )
+                    THEN 1 ELSE 0
+                END
+            ) AS used_count
+        FROM winback_logs w
+        LEFT JOIN discount_codes d ON d.code = w.code
+        GROUP BY w.scenario
+        """
+    )
+    stats = {
+        "expired_sent": 0,
+        "expired_used": 0,
+        "test_sent": 0,
+        "test_used": 0,
+        "active_codes": 0,
+    }
+    for r in rows:
+        sc = str(r["scenario"])
+        if sc in ("expired", "test"):
+            stats[f"{sc}_sent"] = int(r["sent_count"] or 0)
+            stats[f"{sc}_used"] = int(r["used_count"] or 0)
+
+    now_dt = datetime.now(timezone.utc)
+    active_count = 0
+    for dc in await list_winback_discount_codes(limit=500):
+        if not dc.get("is_active"):
+            continue
+        if dc.get("max_uses", -1) > 0 and dc.get("used_count", 0) >= dc["max_uses"]:
+            continue
+        exp_str = (dc.get("rules") or {}).get("expires_at")
+        if exp_str:
+            try:
+                exp_dt = datetime.fromisoformat(exp_str)
+                if exp_dt.tzinfo is None:
+                    exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+                if now_dt > exp_dt:
+                    continue
+            except Exception:
+                pass
+        active_count += 1
+    stats["active_codes"] = active_count
+    return stats
+
+
+async def cleanup_expired_winback_codes(grace_days: int = 7) -> int:
+    now_dt = datetime.now(timezone.utc)
+    cutoff = now_dt - timedelta(days=grace_days)
+    removed = 0
+    for dc in await list_winback_discount_codes(limit=1000):
+        if dc.get("used_count", 0) > 0:
+            continue
+        exp_str = (dc.get("rules") or {}).get("expires_at")
+        if not exp_str:
+            continue
+        try:
+            exp_dt = datetime.fromisoformat(exp_str)
+            if exp_dt.tzinfo is None:
+                exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+            if exp_dt < cutoff and await delete_discount_code(dc["code"]):
+                removed += 1
+        except Exception:
+            continue
+    return removed

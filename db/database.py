@@ -151,6 +151,24 @@ async def init_db() -> None:
 
         CREATE INDEX IF NOT EXISTS idx_bank_sms_fingerprint ON bank_sms_transactions(fingerprint);
         CREATE INDEX IF NOT EXISTS idx_bank_sms_amount ON bank_sms_transactions(amount_toman);
+
+        CREATE TABLE IF NOT EXISTS winback_tracking (
+            tg_id            INTEGER PRIMARY KEY,
+            last_expired_at  TEXT NOT NULL,
+            last_email       TEXT NOT NULL DEFAULT ''
+        );
+
+        CREATE TABLE IF NOT EXISTS winback_logs (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            tg_id       INTEGER NOT NULL,
+            scenario    TEXT NOT NULL,
+            code        TEXT NOT NULL,
+            trigger_ref TEXT NOT NULL DEFAULT '',
+            sent_at     TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_winback_logs_user_scenario
+            ON winback_logs(tg_id, scenario, sent_at);
     """)
 
     async with db.execute("PRAGMA table_info(reserved_renewals)") as cur:

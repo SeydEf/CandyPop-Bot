@@ -3,25 +3,37 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import random
 import time
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from aiogram import Bot
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
-from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+from aiogram.types import CopyTextButton, InlineKeyboardButton, InlineKeyboardMarkup
 
 from db.models import (
+    cleanup_expired_winback_codes,
     clear_notified_alerts,
+    clear_winback_expired_users,
+    create_discount_code,
+    delete_discount_code,
     get_alert_config,
     get_all_notified_alerts_map,
+    get_global_discount_config,
     get_renewal_discount_config,
+    get_winback_candidates_data,
+    get_winback_config,
+    is_global_discount_active,
     record_notified_alert,
     record_scheduler_run,
+    record_winback_expired_user,
+    record_winback_log,
     remove_notified_alerts,
     resolve_client_tg_id,
 )
 from services import xui_api
-from utils.formatting import format_detailed_traffic, to_persian_digits
+from utils.formatting import format_detailed_traffic, format_price, to_persian_digits
 
 logger = logging.getLogger(__name__)
 
@@ -381,6 +393,290 @@ async def _process_single_client(
                         )
 
 
+_WINBACK_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+
+
+def _parse_utc_iso(iso_str: str | None) -> datetime | None:
+    if not iso_str:
+        return None
+    try:
+        dt = datetime.fromisoformat(iso_str)
+        return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+    except Exception:
+        return None
+
+
+def format_winback_discount_label(discount_type: str, amount: int) -> str:
+    if discount_type == "fixed":
+        return format_price(amount)
+    return f"{to_persian_digits(amount)}٪"
+
+
+def format_winback_message(
+    template: str,
+    code: str,
+    discount_type: str,
+    amount: int,
+    validity_hours: int,
+) -> str:
+    discount_str = format_winback_discount_label(discount_type, amount)
+    return (
+        template.replace("{code}", code)
+        .replace("{discount}", discount_str)
+        .replace("{hours}", to_persian_digits(validity_hours))
+    )
+
+
+def select_winback_targets(
+    cfg: dict[str, Any],
+    candidates: dict[str, Any],
+    non_expired_paid_users: set[int],
+    all_paid_panel_users: set[int],
+    now_dt: datetime,
+    global_discount_blocks_coupons: bool = False,
+) -> list[tuple[int, str, str, str]]:
+    if not cfg.get("enabled", False) or global_discount_blocks_coupons:
+        return []
+
+    banned_ids: set[int] = candidates.get("banned_ids", set())
+    tracked_expired: dict[int, tuple[str, str]] = candidates.get("tracked_expired", {})
+    test_users: list[tuple[int, str]] = candidates.get("test_users", [])
+    paid_buyer_ids: set[int] = candidates.get("paid_buyer_ids", set())
+    recent_logs: dict[tuple[int, str], tuple[str, set[str]]] = candidates.get(
+        "recent_logs", {}
+    )
+
+    targets: list[tuple[int, str, str, str]] = []
+
+    exp_cfg = cfg.get("expired") or {}
+    if exp_cfg.get("enabled", False):
+        exp_enabled_at = _parse_utc_iso(exp_cfg.get("enabled_at"))
+        delay_td = timedelta(days=max(1, int(exp_cfg.get("delay_days", 5))))
+        cooldown_td = timedelta(days=max(0, int(exp_cfg.get("cooldown_days", 30))))
+
+        for tg_id, (expired_at_iso, last_email) in tracked_expired.items():
+            if tg_id in banned_ids or tg_id in non_expired_paid_users:
+                continue
+            exp_dt = _parse_utc_iso(expired_at_iso)
+            if not exp_dt:
+                continue
+            if exp_enabled_at and exp_dt < exp_enabled_at:
+                continue
+            if now_dt - exp_dt < delay_td:
+                continue
+            last_sent_iso, sent_refs = recent_logs.get((tg_id, "expired"), ("", set()))
+            if expired_at_iso in sent_refs:
+                continue
+            last_sent_dt = _parse_utc_iso(last_sent_iso)
+            if last_sent_dt and cooldown_td.total_seconds() > 0:
+                if now_dt - last_sent_dt < cooldown_td:
+                    continue
+            targets.append((tg_id, "expired", expired_at_iso, last_email))
+
+    test_cfg = cfg.get("test") or {}
+    if test_cfg.get("enabled", False):
+        test_enabled_at = _parse_utc_iso(test_cfg.get("enabled_at"))
+        delay_td = timedelta(hours=max(1, int(test_cfg.get("delay_hours", 48))))
+        cooldown_td = timedelta(days=max(0, int(test_cfg.get("cooldown_days", 30))))
+
+        for tg_id, last_test_at_iso in test_users:
+            if (
+                tg_id in banned_ids
+                or tg_id in paid_buyer_ids
+                or tg_id in all_paid_panel_users
+            ):
+                continue
+            test_dt = _parse_utc_iso(last_test_at_iso)
+            if not test_dt:
+                continue
+            if test_enabled_at and test_dt < test_enabled_at:
+                continue
+            if now_dt - test_dt < delay_td:
+                continue
+            last_sent_iso, sent_refs = recent_logs.get((tg_id, "test"), ("", set()))
+            if last_test_at_iso in sent_refs:
+                continue
+            last_sent_dt = _parse_utc_iso(last_sent_iso)
+            if last_sent_dt and cooldown_td.total_seconds() > 0:
+                if now_dt - last_sent_dt < cooldown_td:
+                    continue
+            targets.append((tg_id, "test", last_test_at_iso, ""))
+
+    return targets
+
+
+async def process_winback_campaigns(
+    bot: Bot,
+    clients: list[dict[str, Any]],
+    now_ms: int,
+    notified_map: dict[tuple[str, str], float],
+) -> None:
+    cfg = await get_winback_config()
+    if not cfg.get("enabled", False):
+        return
+
+    # Guard against X-UI outage where list_clients() returns [] instead of raising.
+    if not clients:
+        try:
+            await xui_api.list_inbounds()
+        except Exception as e:
+            logger.warning("Skipping winback check; X-UI unreachable: %s", e)
+            return
+
+    now_dt = datetime.fromtimestamp(now_ms / 1000, tz=timezone.utc)
+    non_expired_paid_users: set[int] = set()
+    all_paid_panel_users: set[int] = set()
+    expired_panel_map: dict[int, tuple[str, str]] = {}
+    existing_emails: set[str] = set()
+
+    for c in clients:
+        email = str(c.get("email") or "")
+        if not email:
+            continue
+        existing_emails.add(email)
+        if "_test" in email:
+            continue
+        tg_id = await resolve_client_tg_id(c)
+        if not tg_id:
+            continue
+        all_paid_panel_users.add(tg_id)
+
+        total = c.get("totalGB", 0) or 0
+        used = (c.get("up", 0) or 0) + (c.get("down", 0) or 0)
+        expiry_time = c.get("expiryTime", 0) or 0
+        is_vol_exp = total > 0 and used >= total
+        is_time_exp = expiry_time > 0 and now_ms >= expiry_time
+
+        if is_vol_exp or is_time_exp:
+            if is_time_exp and expiry_time > 0:
+                exp_iso = datetime.fromtimestamp(
+                    expiry_time / 1000, tz=timezone.utc
+                ).isoformat()
+            else:
+                notified_ts = notified_map.get((email, "expired_notice"))
+                exp_iso = (
+                    datetime.fromtimestamp(notified_ts, tz=timezone.utc).isoformat()
+                    if notified_ts
+                    else now_dt.isoformat()
+                )
+            expired_panel_map.setdefault(tg_id, (exp_iso, email))
+        else:
+            non_expired_paid_users.add(tg_id)
+
+    await clear_winback_expired_users(non_expired_paid_users)
+    for tg_id, (exp_iso, email) in expired_panel_map.items():
+        if tg_id not in non_expired_paid_users:
+            await record_winback_expired_user(tg_id, exp_iso, email)
+
+    await cleanup_expired_winback_codes(grace_days=7)
+
+    g_cfg = await get_global_discount_config()
+    blocks_coupons = is_global_discount_active(g_cfg) and not g_cfg.get(
+        "allow_coupon_stack", False
+    )
+
+    candidates = await get_winback_candidates_data()
+    targets = select_winback_targets(
+        cfg=cfg,
+        candidates=candidates,
+        non_expired_paid_users=non_expired_paid_users,
+        all_paid_panel_users=all_paid_panel_users,
+        now_dt=now_dt,
+        global_discount_blocks_coupons=blocks_coupons,
+    )
+
+    for tg_id, scenario, trigger_ref, last_email in targets:
+        sc_cfg = cfg[scenario]
+        disc_type = sc_cfg.get("discount_type", "percent")
+        amount = int(sc_cfg.get("amount", 15) or 15)
+        validity_hours = max(1, int(sc_cfg.get("validity_hours", 24) or 24))
+        expires_at_iso = (now_dt + timedelta(hours=validity_hours)).isoformat()
+
+        code = ""
+        created = False
+        for _ in range(5):
+            candidate_code = "WB-" + "".join(
+                random.choices(_WINBACK_CODE_ALPHABET, k=6)
+            )
+            rules = {
+                "discount_type": disc_type,
+                "amount": amount,
+                "max_uses_per_user": 1,
+                "expires_at": expires_at_iso,
+                "allowed_users": [str(tg_id)],
+                "order_type": "all",
+                "source": "winback",
+                "winback_scenario": scenario,
+            }
+            created = await create_discount_code(
+                code=candidate_code,
+                discount_percent=amount if disc_type == "percent" else 0,
+                max_uses=1,
+                rules=rules,
+            )
+            if created:
+                code = candidate_code
+                break
+
+        if not created or not code:
+            logger.warning("Could not create winback code for user %s", tg_id)
+            continue
+
+        msg_text = format_winback_message(
+            template=str(sc_cfg.get("message") or ""),
+            code=code,
+            discount_type=disc_type,
+            amount=amount,
+            validity_hours=validity_hours,
+        )
+
+        action_row: list[InlineKeyboardButton] = []
+        if scenario == "expired" and last_email and last_email in existing_emails:
+            action_row.append(
+                InlineKeyboardButton(
+                    text="🔄 تمدید اشتراک",
+                    callback_data=f"sub_renew_{last_email}",
+                    style="success",
+                )
+            )
+        action_row.append(
+            InlineKeyboardButton(
+                text="🛒 خرید اشتراک",
+                callback_data="buy_start",
+                style="success",
+            )
+        )
+
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(
+                        text="📋 کپی کد تخفیف",
+                        copy_text=CopyTextButton(text=code),
+                        style="primary",
+                    )
+                ],
+                action_row,
+            ]
+        )
+
+        try:
+            await bot.send_message(
+                chat_id=tg_id,
+                text=msg_text,
+                reply_markup=kb,
+                parse_mode="HTML",
+            )
+            await record_winback_log(tg_id, scenario, code, trigger_ref)
+            logger.info("Sent %s winback code %s to user %s", scenario, code, tg_id)
+        except (TelegramForbiddenError, TelegramBadRequest):
+            await delete_discount_code(code)
+            await record_winback_log(tg_id, scenario, code, trigger_ref)
+        except Exception as e:
+            await delete_discount_code(code)
+            logger.warning("Failed to send winback message to %s: %s", tg_id, e)
+
+
 async def check_and_send_alerts(bot: Bot) -> None:
     try:
         config = await get_alert_config()
@@ -401,9 +697,6 @@ async def check_and_send_alerts(bot: Bot) -> None:
         renewal_discount_percent = int(renewal_discount_cfg.get("percent", 0))
 
         clients = await xui_api.list_clients()
-        if not clients:
-            return
-
         now_ms = int(time.time() * 1000)
 
         notified_map = await get_all_notified_alerts_map()
@@ -411,28 +704,40 @@ async def check_and_send_alerts(bot: Bot) -> None:
         for em, alert_type in notified_map.keys():
             email_alerts.setdefault(em, set()).add(alert_type)
 
-        semaphore = asyncio.Semaphore(CONCURRENCY_LIMIT)
-        tasks = [
-            _process_single_client(
-                client=c,
-                now_ms=now_ms,
-                min_gb=min_gb,
-                min_days=min_days,
-                auto_delete_days=auto_delete_days,
-                low_gb_enabled=low_gb_enabled,
-                expiring_days_enabled=expiring_days_enabled,
-                expired_notice_enabled=expired_notice_enabled,
-                auto_delete_enabled=auto_delete_enabled,
-                email_alerts=email_alerts,
-                notified_map=notified_map,
+        if clients:
+            semaphore = asyncio.Semaphore(CONCURRENCY_LIMIT)
+            tasks = [
+                _process_single_client(
+                    client=c,
+                    now_ms=now_ms,
+                    min_gb=min_gb,
+                    min_days=min_days,
+                    auto_delete_days=auto_delete_days,
+                    low_gb_enabled=low_gb_enabled,
+                    expiring_days_enabled=expiring_days_enabled,
+                    expired_notice_enabled=expired_notice_enabled,
+                    auto_delete_enabled=auto_delete_enabled,
+                    email_alerts=email_alerts,
+                    notified_map=notified_map,
+                    bot=bot,
+                    semaphore=semaphore,
+                    renewal_discount_enabled=renewal_discount_enabled,
+                    renewal_discount_percent=renewal_discount_percent,
+                )
+                for c in clients
+            ]
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+        try:
+            await process_winback_campaigns(
                 bot=bot,
-                semaphore=semaphore,
-                renewal_discount_enabled=renewal_discount_enabled,
-                renewal_discount_percent=renewal_discount_percent,
+                clients=clients or [],
+                now_ms=now_ms,
+                notified_map=notified_map,
             )
-            for c in clients
-        ]
-        await asyncio.gather(*tasks, return_exceptions=True)
+        except Exception as e:
+            logger.error("Error in winback campaigns check: %s", e)
+
         await record_scheduler_run("alert_scheduler")
 
     except Exception as e:
