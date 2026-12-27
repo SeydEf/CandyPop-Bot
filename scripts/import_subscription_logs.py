@@ -209,7 +209,6 @@ async def run_import(
                 source=source,
                 invoice_id=invoice_id,
                 status=status,
-                used_bytes=used_bytes,
                 renew_count=renew_count,
                 created_at=created_iso,
                 last_renewed_at=last_renewed_at,
@@ -321,6 +320,104 @@ async def run_import(
     return stats
 
 
+async def run_sync_duration(dry_run: bool = False) -> dict[str, int]:
+    if not dry_run:
+        await init_db()
+
+    db = await get_db()
+    tbl_rows = await db.execute_fetchall(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name='subscription_logs'"
+    )
+    if not tbl_rows:
+        return {
+            "candidates": 0,
+            "matched_exact": 0,
+            "matched_near": 0,
+            "unmatched": 0,
+        }
+
+    log_rows = await db.execute_fetchall(
+        """
+        SELECT id, tg_id, email, total_gb, created_at
+        FROM subscription_logs
+        WHERE COALESCE(duration_days, 0) <= 0
+        """
+    )
+
+    inv_rows = await db.execute_fetchall(
+        """
+        SELECT id, tg_id, duration_days, data_gb, target_email, created_at
+        FROM invoices
+        WHERE status = 'approved'
+          AND COALESCE(target_email, '') != 'TOPUP'
+          AND duration_days > 0
+        ORDER BY created_at ASC
+        """
+    )
+
+    latest_by_email: dict[str, int] = {}
+    unnamed_by_user: dict[int, list[tuple[int, int, datetime]]] = {}
+    for inv in inv_rows:
+        dur = int(inv["duration_days"] or 0)
+        if dur <= 0:
+            continue
+        em = str(inv["target_email"] or "").strip()
+        if em:
+            latest_by_email[em] = dur
+        else:
+            inv_dt = _parse_iso(str(inv["created_at"] or ""))
+            if inv_dt:
+                unnamed_by_user.setdefault(int(inv["tg_id"]), []).append(
+                    (dur, int(inv["data_gb"] or 0), inv_dt)
+                )
+
+    stats = {
+        "candidates": len(log_rows),
+        "matched_exact": 0,
+        "matched_near": 0,
+        "unmatched": 0,
+    }
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    for row in log_rows:
+        email = str(row["email"] or "").strip()
+        matched_dur = latest_by_email.get(email)
+        if matched_dur:
+            stats["matched_exact"] += 1
+        else:
+            log_dt = _parse_iso(str(row["created_at"] or ""))
+            log_gb = round(float(row["total_gb"] or 0))
+            best_dur: int | None = None
+            best_diff = 901.0
+            if log_dt:
+                for inv_dur, inv_gb, inv_dt in unnamed_by_user.get(
+                    int(row["tg_id"]), []
+                ):
+                    if inv_gb != log_gb:
+                        continue
+                    diff = abs((inv_dt - log_dt).total_seconds())
+                    if diff <= 900 and diff < best_diff:
+                        best_diff = diff
+                        best_dur = inv_dur
+            if best_dur:
+                matched_dur = best_dur
+                stats["matched_near"] += 1
+            else:
+                stats["unmatched"] += 1
+                continue
+
+        if not dry_run:
+            await db.execute(
+                "UPDATE subscription_logs SET duration_days = ?, updated_at = ? WHERE id = ?",
+                (matched_dur, now_iso, int(row["id"])),
+            )
+
+    if not dry_run:
+        await db.commit()
+
+    return stats
+
+
 async def _main() -> None:
     parser = argparse.ArgumentParser(
         description="Import existing 3x-ui clients and historical invoices into subscription_logs."
@@ -328,13 +425,30 @@ async def _main() -> None:
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Preview import counts without modifying the database.",
+        help="Preview changes without modifying the database.",
+    )
+    parser.add_argument(
+        "--sync-duration",
+        action="store_true",
+        help="Only backfill duration_days for existing subscription_logs rows with duration_days = 0 from matching invoices.",
     )
     args = parser.parse_args()
 
-    mode_label = "DRY-RUN (no changes written)" if args.dry_run else "LIVE IMPORT"
-    print(f"=== Subscription Logs Import [{mode_label}] ===")
+    mode_label = "DRY-RUN (no changes written)" if args.dry_run else "LIVE"
     try:
+        if args.sync_duration:
+            print(f"=== Sync duration_days from Invoices [{mode_label}] ===")
+            stats = await run_sync_duration(dry_run=args.dry_run)
+            total_updated = stats["matched_exact"] + stats["matched_near"]
+            print(f"Rows with duration_days=0 : {stats['candidates']}")
+            print(f"Matched & updated         : {total_updated}")
+            print(f"  - exact (target_email)  : {stats['matched_exact']}")
+            print(f"  - near (same user+GB)   : {stats['matched_near']}")
+            print(f"Unmatched (kept 0)        : {stats['unmatched']}")
+            print("Done.")
+            return
+
+        print(f"=== Subscription Logs Import [{mode_label}] ===")
         stats = await run_import(dry_run=args.dry_run)
         total_xui = (
             stats["xui_imported_active"]

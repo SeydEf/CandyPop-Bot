@@ -89,7 +89,6 @@ async def activate_fresh_plan(
             expiry_time_ms=new_expiry_ms,
             limit_ip=users_count,
             tg_id=resolved_tg or None,
-            reset_used=True,
         )
     except Exception as e:
         logger.warning(
@@ -249,7 +248,6 @@ async def activate_reserved_renewal(
             limit_ip=users_count,
             tg_id=tg_id or None,
             invoice_id=reserved.get("invoice_id"),
-            reset_used=True,
         )
     except Exception as e:
         logger.warning(

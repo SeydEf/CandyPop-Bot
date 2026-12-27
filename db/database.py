@@ -161,7 +161,6 @@ async def init_db() -> None:
             source          TEXT NOT NULL DEFAULT 'purchase',
             invoice_id      TEXT,
             total_gb        REAL NOT NULL DEFAULT 0,
-            used_bytes      INTEGER NOT NULL DEFAULT 0,
             duration_days   INTEGER NOT NULL DEFAULT 0,
             limit_ip        INTEGER NOT NULL DEFAULT 1,
             expiry_time_ms  INTEGER NOT NULL DEFAULT 0,
@@ -245,6 +244,12 @@ async def init_db() -> None:
     await db.execute(
         "CREATE INDEX IF NOT EXISTS idx_res_renewals_tg_id ON reserved_renewals(tg_id, status)"
     )
+
+    async with db.execute("PRAGMA table_info(subscription_logs)") as cur:
+        sub_log_cols = {row["name"] for row in await cur.fetchall()}
+    if "used_bytes" in sub_log_cols:
+        await db.execute("ALTER TABLE subscription_logs DROP COLUMN used_bytes")
+
     await db.commit()
 
 

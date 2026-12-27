@@ -16,7 +16,7 @@ from db.models import (
     sync_subscription_logs_from_clients,
     update_subscription_log,
 )
-from scripts.import_subscription_logs import run_import
+from scripts.import_subscription_logs import run_import, run_sync_duration
 
 
 async def _test_subscription_logs_lifecycle() -> None:
@@ -133,14 +133,13 @@ async def _test_subscription_logs_lifecycle() -> None:
                 duration_days=30,
                 expiry_time_ms=now_ms + 30 * 86_400_000,
                 limit_ip=2,
-                reset_used=True,
             )
             log_row2 = await get_subscription_log_by_id(log_row["id"])
             assert log_row2 is not None
+            assert "used_bytes" not in log_row2
             assert log_row2["status"] == "active"
             assert log_row2["renew_count"] == 1
             assert log_row2["expired_at"] is None
-            assert log_row2["used_bytes"] == 0
 
             # Counts & filter tabs
             counts = await get_user_subscription_logs_counts(100)
@@ -318,7 +317,149 @@ async def _test_import_script() -> None:
             database._db = orig_db
 
 
+async def _test_drop_used_bytes_and_sync_duration() -> None:
+    with tempfile.NamedTemporaryFile(suffix=".db") as tmp:
+        orig_path = database.DB_PATH
+        orig_db = database._db
+        database.DB_PATH = tmp.name
+        database._db = None
+        try:
+            await database.init_db()
+            conn = await database.get_db()
+            # Simulate an older DB that still has used_bytes column
+            await conn.execute(
+                "ALTER TABLE subscription_logs ADD COLUMN used_bytes INTEGER NOT NULL DEFAULT 0"
+            )
+            await conn.commit()
+
+            await database.init_db()
+            async with conn.execute("PRAGMA table_info(subscription_logs)") as cur:
+                cols = {r["name"] for r in await cur.fetchall()}
+            assert "used_bytes" not in cols
+
+            now_dt = datetime(2026, 6, 15, 12, 0, tzinfo=timezone.utc)
+            await conn.executemany(
+                "INSERT INTO users (tg_id) VALUES (?)",
+                [(10,), (20,), (30,)],
+            )
+            # 3 panel_sync rows with duration_days = 0
+            await create_subscription_log(
+                tg_id=10,
+                email="u10_exact",
+                total_gb=50,
+                duration_days=0,
+                expiry_time_ms=0,
+                source="panel_sync",
+                created_at=now_dt.isoformat(),
+            )
+            await create_subscription_log(
+                tg_id=20,
+                email="u20_near",
+                total_gb=30,
+                duration_days=0,
+                expiry_time_ms=0,
+                source="panel_sync",
+                created_at=now_dt.isoformat(),
+            )
+            await create_subscription_log(
+                tg_id=30,
+                email="u30_nomatch",
+                total_gb=80,
+                duration_days=0,
+                expiry_time_ms=0,
+                source="panel_sync",
+                created_at=now_dt.isoformat(),
+            )
+
+            await conn.executemany(
+                """INSERT INTO invoices
+                   (id, tg_id, amount, duration_days, data_gb, users_count, status, created_at, expires_at, target_email)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                [
+                    # Exact match (older 30d, newer 60d -> should pick 60)
+                    (
+                        "I1",
+                        10,
+                        50000,
+                        30,
+                        50,
+                        1,
+                        "approved",
+                        (now_dt - timedelta(days=30)).isoformat(),
+                        now_dt.isoformat(),
+                        "u10_exact",
+                    ),
+                    (
+                        "I2",
+                        10,
+                        90000,
+                        60,
+                        50,
+                        1,
+                        "approved",
+                        now_dt.isoformat(),
+                        now_dt.isoformat(),
+                        "u10_exact",
+                    ),
+                    # Near match (target_email NULL, same user + 30GB + 5 min apart)
+                    (
+                        "I3",
+                        20,
+                        40000,
+                        45,
+                        30,
+                        1,
+                        "approved",
+                        (now_dt - timedelta(minutes=5)).isoformat(),
+                        now_dt.isoformat(),
+                        None,
+                    ),
+                    # Too far (2 hours apart) -> should NOT match u30_nomatch
+                    (
+                        "I4",
+                        30,
+                        80000,
+                        90,
+                        80,
+                        1,
+                        "approved",
+                        (now_dt - timedelta(hours=2)).isoformat(),
+                        now_dt.isoformat(),
+                        None,
+                    ),
+                ],
+            )
+            await conn.commit()
+
+            dry = await run_sync_duration(dry_run=True)
+            assert dry == {
+                "candidates": 3,
+                "matched_exact": 1,
+                "matched_near": 1,
+                "unmatched": 1,
+            }
+            # Dry-run must not modify DB
+            rows_dry, _ = await get_user_subscription_logs_paginated(10, "all", 0, 5)
+            assert rows_dry[0]["duration_days"] == 0
+
+            live = await run_sync_duration(dry_run=False)
+            assert live == dry
+
+            r10, _ = await get_user_subscription_logs_paginated(10, "all", 0, 5)
+            r20, _ = await get_user_subscription_logs_paginated(20, "all", 0, 5)
+            r30, _ = await get_user_subscription_logs_paginated(30, "all", 0, 5)
+            assert r10[0]["duration_days"] == 60
+            assert r10[0]["source"] == "panel_sync"  # ONLY duration_days touched
+            assert r20[0]["duration_days"] == 45
+            assert r30[0]["duration_days"] == 0
+        finally:
+            await database.close_db()
+            database.DB_PATH = orig_path
+            database._db = orig_db
+
+
 if __name__ == "__main__":
     asyncio.run(_test_subscription_logs_lifecycle())
     asyncio.run(_test_import_script())
+    asyncio.run(_test_drop_used_bytes_and_sync_duration())
     print("OK")

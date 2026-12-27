@@ -4835,7 +4835,15 @@ async def admin_sub_log_detail_handler(
     )
     gb = float(log.get("total_gb") or 0)
     vol_str = format_size_gb(gb) if gb > 0 else "♾️ نامحدود"
-    used_str = format_size(int(log.get("used_bytes") or 0))
+    used_part = ""
+    if str(log.get("status") or "") != "deleted":
+        try:
+            traffic = await xui_api.get_client_traffic(str(log["email"]))
+            if traffic is not None:
+                live_used = int(traffic.get("up") or 0) + int(traffic.get("down") or 0)
+                used_part = f" (مصرف فعلی: {format_size(live_used)})"
+        except Exception:
+            pass
     dur_days = int(log.get("duration_days") or 0)
     dur_str = f"{to_persian_digits(dur_days)} روز" if dur_days > 0 else "نامشخص"
     limit_ip = int(log.get("limit_ip") or 0)
@@ -4863,7 +4871,7 @@ async def admin_sub_log_detail_handler(
         [
             f"🔘 <b>وضعیت:</b> {icon} <b>{badge}</b>",
             f"📌 <b>منبع ثبت:</b> {source_str}",
-            f"📊 <b>حجم:</b> {vol_str} (مصرف ثبت‌شده: {used_str})",
+            f"📊 <b>حجم:</b> {vol_str}{used_part}",
             f"⏱ <b>مدت پلن:</b> {dur_str} | 👥 <b>سقف کاربر:</b> {ip_str}",
             f"🔄 <b>تعداد تمدید:</b> {to_persian_digits(renew_count)} بار",
             f"📅 <b>تاریخ ساخت:</b> {format_datetime(log.get('created_at')) if log.get('created_at') else 'نامشخص'}",

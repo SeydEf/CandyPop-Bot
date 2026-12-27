@@ -3373,7 +3373,6 @@ _SUB_LOG_UPDATABLE_COLS = {
     "source",
     "invoice_id",
     "total_gb",
-    "used_bytes",
     "duration_days",
     "limit_ip",
     "expiry_time_ms",
@@ -3398,7 +3397,6 @@ async def create_subscription_log(
     source: str = "purchase",
     invoice_id: str | None = None,
     status: str = "active",
-    used_bytes: int = 0,
     renew_count: int = 0,
     created_at: str | None = None,
     last_renewed_at: str | None = None,
@@ -3417,17 +3415,16 @@ async def create_subscription_log(
         """
         INSERT INTO subscription_logs (
             tg_id, email, original_email, sub_id, source, invoice_id,
-            total_gb, used_bytes, duration_days, limit_ip, expiry_time_ms,
+            total_gb, duration_days, limit_ip, expiry_time_ms,
             status, renew_count, created_at, updated_at, last_renewed_at,
             expired_at, expire_reason, deleted_at, delete_reason
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(email) DO UPDATE SET
             tg_id = excluded.tg_id,
             sub_id = CASE WHEN excluded.sub_id != '' THEN excluded.sub_id ELSE subscription_logs.sub_id END,
             invoice_id = COALESCE(excluded.invoice_id, subscription_logs.invoice_id),
             total_gb = excluded.total_gb,
-            used_bytes = excluded.used_bytes,
             duration_days = CASE WHEN excluded.duration_days > 0 THEN excluded.duration_days ELSE subscription_logs.duration_days END,
             limit_ip = excluded.limit_ip,
             expiry_time_ms = excluded.expiry_time_ms,
@@ -3446,7 +3443,6 @@ async def create_subscription_log(
             source,
             invoice_id,
             float(total_gb),
-            int(used_bytes),
             int(duration_days),
             int(limit_ip),
             int(expiry_time_ms),
@@ -3473,7 +3469,6 @@ async def record_subscription_renewal(
     limit_ip: int | None = None,
     tg_id: int | None = None,
     invoice_id: str | None = None,
-    reset_used: bool = False,
 ) -> bool:
     if not email or "_test" in email:
         return False
@@ -3481,7 +3476,7 @@ async def record_subscription_renewal(
     db = await get_db()
     now_iso = datetime.now(timezone.utc).isoformat()
     cursor = await db.execute(
-        "SELECT id, limit_ip, used_bytes FROM subscription_logs WHERE email = ?",
+        "SELECT id, limit_ip FROM subscription_logs WHERE email = ?",
         (email,),
     )
     row = await cursor.fetchone()
@@ -3503,12 +3498,10 @@ async def record_subscription_renewal(
         return False
 
     new_limit_ip = int(limit_ip) if limit_ip else int(row["limit_ip"] or 1)
-    new_used = 0 if reset_used else int(row["used_bytes"] or 0)
     await db.execute(
         """
         UPDATE subscription_logs
         SET total_gb = ?,
-            used_bytes = ?,
             duration_days = CASE WHEN ? > 0 THEN ? ELSE duration_days END,
             limit_ip = ?,
             expiry_time_ms = ?,
@@ -3525,7 +3518,6 @@ async def record_subscription_renewal(
         """,
         (
             float(total_gb),
-            new_used,
             int(duration_days),
             int(duration_days),
             new_limit_ip,
@@ -3668,7 +3660,6 @@ async def sync_subscription_logs_from_clients(
                 UPDATE subscription_logs
                 SET sub_id = CASE WHEN ? != '' THEN ? ELSE sub_id END,
                     total_gb = ?,
-                    used_bytes = ?,
                     limit_ip = ?,
                     expiry_time_ms = ?,
                     status = ?,
@@ -3683,7 +3674,6 @@ async def sync_subscription_logs_from_clients(
                     sub_id,
                     sub_id,
                     total_gb,
-                    used_bytes,
                     limit_ip,
                     expiry_time,
                     status,
@@ -3712,11 +3702,11 @@ async def sync_subscription_logs_from_clients(
                 """
                 INSERT OR IGNORE INTO subscription_logs (
                     tg_id, email, original_email, sub_id, source,
-                    total_gb, used_bytes, duration_days, limit_ip, expiry_time_ms,
+                    total_gb, duration_days, limit_ip, expiry_time_ms,
                     status, renew_count, created_at, updated_at,
                     expired_at, expire_reason
                 )
-                VALUES (?, ?, ?, ?, 'panel_sync', ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, 'panel_sync', ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)
                 """,
                 (
                     tg_id,
@@ -3724,7 +3714,6 @@ async def sync_subscription_logs_from_clients(
                     email,
                     sub_id,
                     total_gb,
-                    used_bytes,
                     dur_days,
                     limit_ip,
                     expiry_time,
