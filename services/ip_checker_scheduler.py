@@ -96,6 +96,12 @@ async def _process_client_ip_limit(
                         await xui_api.update_client(email, update_data)
 
                     await set_ip_suspended(email, True)
+                    try:
+                        from db.models import update_subscription_log
+
+                        await update_subscription_log(email, status="suspended")
+                    except Exception:
+                        pass
 
                     if tg_id > 0:
                         try:

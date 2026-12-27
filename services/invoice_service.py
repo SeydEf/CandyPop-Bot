@@ -191,6 +191,26 @@ async def approve_invoice(
 
         client = await xui_api.get_client(email)
         sub_id = client.get("subId", "") if client else ""
+
+        if not target_email:
+            try:
+                from db.models import create_subscription_log
+
+                await create_subscription_log(
+                    tg_id=tg_id,
+                    email=email,
+                    total_gb=gb,
+                    duration_days=duration,
+                    expiry_time_ms=expiry_ms,
+                    limit_ip=users_count,
+                    sub_id=sub_id,
+                    source="purchase",
+                    invoice_id=invoice_id,
+                )
+            except Exception as log_err:
+                logger.warning(
+                    "Failed to record subscription_log for %s: %s", email, log_err
+                )
         sub_link = f"{SUB_BASE_URL}/{sub_id}" if sub_id else "نامشخص"
 
         vol_label = await format_volume_label(gb, with_fair_policy=True)

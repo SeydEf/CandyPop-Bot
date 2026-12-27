@@ -2312,6 +2312,11 @@ async def rename_client_references(old_email: str, new_email: str) -> None:
         "UPDATE invoices SET target_email = ? WHERE target_email = ?",
         (new_email, old_email),
     )
+    now_iso = datetime.now(timezone.utc).isoformat()
+    await db.execute(
+        "UPDATE subscription_logs SET email = ?, updated_at = ? WHERE email = ?",
+        (new_email, now_iso, old_email),
+    )
     await db.commit()
     logger.info(
         "Cascaded rename from '%s' to '%s' across database tables",
@@ -3362,40 +3367,502 @@ async def reset_winback_config() -> dict[str, Any]:
     return cfg
 
 
-async def record_winback_expired_user(
-    tg_id: int, expired_at_iso: str, email: str = ""
-) -> None:
+_SUB_LOG_UPDATABLE_COLS = {
+    "tg_id",
+    "sub_id",
+    "source",
+    "invoice_id",
+    "total_gb",
+    "used_bytes",
+    "duration_days",
+    "limit_ip",
+    "expiry_time_ms",
+    "status",
+    "renew_count",
+    "last_renewed_at",
+    "expired_at",
+    "expire_reason",
+    "deleted_at",
+    "delete_reason",
+}
+
+
+async def create_subscription_log(
+    tg_id: int,
+    email: str,
+    total_gb: float,
+    duration_days: int,
+    expiry_time_ms: int,
+    limit_ip: int = 1,
+    sub_id: str = "",
+    source: str = "purchase",
+    invoice_id: str | None = None,
+    status: str = "active",
+    used_bytes: int = 0,
+    renew_count: int = 0,
+    created_at: str | None = None,
+    last_renewed_at: str | None = None,
+    expired_at: str | None = None,
+    expire_reason: str = "",
+    deleted_at: str | None = None,
+    delete_reason: str = "",
+) -> bool:
+    if not email or "_test" in email:
+        return False
+
     db = await get_db()
+    now_iso = datetime.now(timezone.utc).isoformat()
+    created_val = created_at or now_iso
     await db.execute(
-        """INSERT OR IGNORE INTO winback_tracking (tg_id, last_expired_at, last_email)
-           VALUES (?, ?, ?)""",
-        (tg_id, expired_at_iso, email),
+        """
+        INSERT INTO subscription_logs (
+            tg_id, email, original_email, sub_id, source, invoice_id,
+            total_gb, used_bytes, duration_days, limit_ip, expiry_time_ms,
+            status, renew_count, created_at, updated_at, last_renewed_at,
+            expired_at, expire_reason, deleted_at, delete_reason
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(email) DO UPDATE SET
+            tg_id = excluded.tg_id,
+            sub_id = CASE WHEN excluded.sub_id != '' THEN excluded.sub_id ELSE subscription_logs.sub_id END,
+            invoice_id = COALESCE(excluded.invoice_id, subscription_logs.invoice_id),
+            total_gb = excluded.total_gb,
+            used_bytes = excluded.used_bytes,
+            duration_days = CASE WHEN excluded.duration_days > 0 THEN excluded.duration_days ELSE subscription_logs.duration_days END,
+            limit_ip = excluded.limit_ip,
+            expiry_time_ms = excluded.expiry_time_ms,
+            status = excluded.status,
+            updated_at = excluded.updated_at,
+            expired_at = COALESCE(excluded.expired_at, subscription_logs.expired_at),
+            expire_reason = CASE WHEN excluded.expire_reason != '' THEN excluded.expire_reason ELSE subscription_logs.expire_reason END,
+            deleted_at = COALESCE(excluded.deleted_at, subscription_logs.deleted_at),
+            delete_reason = CASE WHEN excluded.delete_reason != '' THEN excluded.delete_reason ELSE subscription_logs.delete_reason END
+        """,
+        (
+            int(tg_id),
+            email,
+            email,
+            sub_id or "",
+            source,
+            invoice_id,
+            float(total_gb),
+            int(used_bytes),
+            int(duration_days),
+            int(limit_ip),
+            int(expiry_time_ms),
+            status,
+            int(renew_count),
+            created_val,
+            now_iso,
+            last_renewed_at,
+            expired_at,
+            expire_reason,
+            deleted_at,
+            delete_reason,
+        ),
     )
     await db.commit()
+    return True
 
 
-async def clear_winback_expired_users(tg_ids: set[int]) -> None:
-    if not tg_ids:
-        return
+async def record_subscription_renewal(
+    email: str,
+    total_gb: float,
+    duration_days: int,
+    expiry_time_ms: int,
+    limit_ip: int | None = None,
+    tg_id: int | None = None,
+    invoice_id: str | None = None,
+    reset_used: bool = False,
+) -> bool:
+    if not email or "_test" in email:
+        return False
+
     db = await get_db()
-    placeholders = ",".join("?" for _ in tg_ids)
+    now_iso = datetime.now(timezone.utc).isoformat()
+    cursor = await db.execute(
+        "SELECT id, limit_ip, used_bytes FROM subscription_logs WHERE email = ?",
+        (email,),
+    )
+    row = await cursor.fetchone()
+    if not row:
+        if tg_id and tg_id > 0:
+            return await create_subscription_log(
+                tg_id=tg_id,
+                email=email,
+                total_gb=total_gb,
+                duration_days=duration_days,
+                expiry_time_ms=expiry_time_ms,
+                limit_ip=limit_ip or 1,
+                source="purchase",
+                invoice_id=invoice_id,
+                status="active",
+                renew_count=1,
+                last_renewed_at=now_iso,
+            )
+        return False
+
+    new_limit_ip = int(limit_ip) if limit_ip else int(row["limit_ip"] or 1)
+    new_used = 0 if reset_used else int(row["used_bytes"] or 0)
     await db.execute(
-        f"DELETE FROM winback_tracking WHERE tg_id IN ({placeholders})",
-        tuple(tg_ids),
+        """
+        UPDATE subscription_logs
+        SET total_gb = ?,
+            used_bytes = ?,
+            duration_days = CASE WHEN ? > 0 THEN ? ELSE duration_days END,
+            limit_ip = ?,
+            expiry_time_ms = ?,
+            status = 'active',
+            renew_count = renew_count + 1,
+            last_renewed_at = ?,
+            expired_at = NULL,
+            expire_reason = '',
+            deleted_at = NULL,
+            delete_reason = '',
+            invoice_id = COALESCE(?, invoice_id),
+            updated_at = ?
+        WHERE email = ?
+        """,
+        (
+            float(total_gb),
+            new_used,
+            int(duration_days),
+            int(duration_days),
+            new_limit_ip,
+            int(expiry_time_ms),
+            now_iso,
+            invoice_id,
+            now_iso,
+            email,
+        ),
     )
     await db.commit()
+    return True
 
 
-async def get_winback_candidates_data() -> dict[str, Any]:
+async def update_subscription_log(email: str, **fields: Any) -> bool:
+    if not email or "_test" in email:
+        return False
+
+    clean = {k: v for k, v in fields.items() if k in _SUB_LOG_UPDATABLE_COLS}
+    if not clean:
+        return False
+
+    clean["updated_at"] = datetime.now(timezone.utc).isoformat()
+    set_clause = ", ".join(f"{col} = ?" for col in clean)
+    params = [*clean.values(), email]
+
     db = await get_db()
-
-    tracked_rows = await db.execute_fetchall(
-        "SELECT tg_id, last_expired_at, last_email FROM winback_tracking"
+    cursor = await db.execute(
+        f"UPDATE subscription_logs SET {set_clause} WHERE email = ?",
+        params,
     )
-    tracked_expired = {
-        int(r["tg_id"]): (str(r["last_expired_at"]), str(r["last_email"] or ""))
-        for r in tracked_rows
+    await db.commit()
+    return cursor.rowcount > 0
+
+
+async def mark_subscription_deleted(
+    email: str,
+    reason: str = "admin_delete",
+    expired_at: str | None = None,
+    expire_reason: str = "",
+) -> bool:
+    if not email or "_test" in email:
+        return False
+
+    db = await get_db()
+    now_iso = datetime.now(timezone.utc).isoformat()
+    cursor = await db.execute(
+        """
+        UPDATE subscription_logs
+        SET status = 'deleted',
+            deleted_at = COALESCE(deleted_at, ?),
+            delete_reason = CASE WHEN delete_reason = '' THEN ? ELSE delete_reason END,
+            expired_at = COALESCE(expired_at, ?),
+            expire_reason = CASE WHEN expire_reason = '' AND ? != '' THEN ? ELSE expire_reason END,
+            updated_at = ?
+        WHERE email = ?
+        """,
+        (now_iso, reason, expired_at, expire_reason, expire_reason, now_iso, email),
+    )
+    await db.commit()
+    return cursor.rowcount > 0
+
+
+async def sync_subscription_logs_from_clients(
+    clients: list[dict[str, Any]],
+    now_ms: int,
+    notified_map: dict[tuple[str, str], float] | None = None,
+) -> dict[str, int]:
+    db = await get_db()
+    now_dt = datetime.fromtimestamp(now_ms / 1000, tz=timezone.utc)
+    now_iso = now_dt.isoformat()
+    notified_map = notified_map or {}
+
+    ip_rows = await db.execute_fetchall(
+        "SELECT email FROM ip_violations WHERE suspended = 1"
+    )
+    ip_suspended_emails = {str(r["email"]) for r in ip_rows}
+
+    existing_rows = await db.execute_fetchall(
+        "SELECT email, status, expired_at, expire_reason FROM subscription_logs"
+    )
+    existing_map = {str(r["email"]): dict(r) for r in existing_rows}
+
+    seen_emails: set[str] = set()
+    inserted = 0
+    updated = 0
+    marked_deleted = 0
+
+    for c in clients:
+        email = str(c.get("email") or "")
+        if not email or "_test" in email:
+            continue
+        seen_emails.add(email)
+
+        total_bytes = int(c.get("totalGB", 0) or 0)
+        total_gb = round(total_bytes / (1024**3), 2) if total_bytes > 0 else 0.0
+        used_bytes = int(c.get("up", 0) or 0) + int(c.get("down", 0) or 0)
+        expiry_time = int(c.get("expiryTime", 0) or 0)
+        limit_ip = int(c.get("limitIp", 0) or 0)
+        sub_id = str(c.get("subId") or "")
+        is_enabled = bool(c.get("enable", True))
+
+        is_vol_exp = total_bytes > 0 and used_bytes >= total_bytes
+        is_time_exp = expiry_time > 0 and now_ms >= expiry_time
+        is_expired = is_vol_exp or is_time_exp
+
+        prev = existing_map.get(email)
+        expired_at: str | None = prev["expired_at"] if prev else None
+        expire_reason: str = (prev["expire_reason"] or "") if prev else ""
+
+        if is_expired:
+            status = "expired"
+            if not expire_reason:
+                expire_reason = "volume" if is_vol_exp else "time"
+            if not expired_at:
+                if is_time_exp and expiry_time > 0:
+                    expired_at = datetime.fromtimestamp(
+                        expiry_time / 1000, tz=timezone.utc
+                    ).isoformat()
+                else:
+                    notified_ts = notified_map.get((email, "expired_notice"))
+                    expired_at = (
+                        datetime.fromtimestamp(notified_ts, tz=timezone.utc).isoformat()
+                        if notified_ts
+                        else now_iso
+                    )
+        elif not is_enabled:
+            if email in ip_suspended_emails or (prev and prev["status"] == "suspended"):
+                status = "suspended"
+            else:
+                status = "disabled"
+        else:
+            status = "active"
+            expired_at = None
+            expire_reason = ""
+
+        if prev:
+            await db.execute(
+                """
+                UPDATE subscription_logs
+                SET sub_id = CASE WHEN ? != '' THEN ? ELSE sub_id END,
+                    total_gb = ?,
+                    used_bytes = ?,
+                    limit_ip = ?,
+                    expiry_time_ms = ?,
+                    status = ?,
+                    expired_at = ?,
+                    expire_reason = ?,
+                    deleted_at = NULL,
+                    delete_reason = '',
+                    updated_at = ?
+                WHERE email = ?
+                """,
+                (
+                    sub_id,
+                    sub_id,
+                    total_gb,
+                    used_bytes,
+                    limit_ip,
+                    expiry_time,
+                    status,
+                    expired_at,
+                    expire_reason,
+                    now_iso,
+                    email,
+                ),
+            )
+            updated += 1
+        else:
+            tg_id = await resolve_client_tg_id(c)
+            if tg_id <= 0:
+                continue
+            created_raw = c.get("createdAt") or 0
+            created_iso = (
+                datetime.fromtimestamp(
+                    (created_raw / 1000 if created_raw > 10**11 else created_raw),
+                    tz=timezone.utc,
+                ).isoformat()
+                if created_raw
+                else now_iso
+            )
+            dur_days = int(abs(expiry_time) / (86400 * 1000)) if expiry_time < 0 else 0
+            await db.execute(
+                """
+                INSERT OR IGNORE INTO subscription_logs (
+                    tg_id, email, original_email, sub_id, source,
+                    total_gb, used_bytes, duration_days, limit_ip, expiry_time_ms,
+                    status, renew_count, created_at, updated_at,
+                    expired_at, expire_reason
+                )
+                VALUES (?, ?, ?, ?, 'panel_sync', ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)
+                """,
+                (
+                    tg_id,
+                    email,
+                    email,
+                    sub_id,
+                    total_gb,
+                    used_bytes,
+                    dur_days,
+                    limit_ip,
+                    expiry_time,
+                    status,
+                    created_iso,
+                    now_iso,
+                    expired_at,
+                    expire_reason,
+                ),
+            )
+            inserted += 1
+
+    for email, prev in existing_map.items():
+        if prev["status"] != "deleted" and email not in seen_emails:
+            await db.execute(
+                """
+                UPDATE subscription_logs
+                SET status = 'deleted',
+                    deleted_at = COALESCE(deleted_at, ?),
+                    delete_reason = CASE WHEN delete_reason = '' THEN 'panel_removed' ELSE delete_reason END,
+                    updated_at = ?
+                WHERE email = ?
+                """,
+                (now_iso, now_iso, email),
+            )
+            marked_deleted += 1
+
+    await db.commit()
+    return {
+        "inserted": inserted,
+        "updated": updated,
+        "marked_deleted": marked_deleted,
     }
+
+
+async def get_user_subscription_logs_counts(tg_id: int) -> dict[str, int]:
+    db = await get_db()
+    rows = await db.execute_fetchall(
+        """
+        SELECT
+            COUNT(*) AS total_cnt,
+            SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END) AS active_cnt,
+            SUM(CASE WHEN status IN ('expired', 'deleted') THEN 1 ELSE 0 END) AS ended_cnt
+        FROM subscription_logs
+        WHERE tg_id = ?
+        """,
+        (tg_id,),
+    )
+    if not rows:
+        return {"all": 0, "active": 0, "ended": 0}
+    r = rows[0]
+    return {
+        "all": int(r["total_cnt"] or 0),
+        "active": int(r["active_cnt"] or 0),
+        "ended": int(r["ended_cnt"] or 0),
+    }
+
+
+async def get_user_subscription_logs_paginated(
+    tg_id: int,
+    status_filter: str = "all",
+    page: int = 0,
+    page_size: int = 5,
+) -> tuple[list[dict[str, Any]], int]:
+    db = await get_db()
+    where = "tg_id = ?"
+    if status_filter == "active":
+        where += " AND status = 'active'"
+    elif status_filter == "ended":
+        where += " AND status IN ('expired', 'deleted')"
+
+    cnt_rows = await db.execute_fetchall(
+        f"SELECT COUNT(*) AS cnt FROM subscription_logs WHERE {where}",
+        (tg_id,),
+    )
+    total = int(cnt_rows[0]["cnt"]) if cnt_rows else 0
+
+    offset = max(0, page) * page_size
+    rows = await db.execute_fetchall(
+        f"""
+        SELECT *
+        FROM subscription_logs
+        WHERE {where}
+        ORDER BY created_at DESC, id DESC
+        LIMIT ? OFFSET ?
+        """,
+        (tg_id, page_size, offset),
+    )
+    return [dict(r) for r in rows], total
+
+
+async def get_subscription_log_by_id(log_id: int) -> dict[str, Any] | None:
+    db = await get_db()
+    rows = await db.execute_fetchall(
+        "SELECT * FROM subscription_logs WHERE id = ?",
+        (log_id,),
+    )
+    return dict(rows[0]) if rows else None
+
+
+async def get_winback_candidates_data(now_ms: int | None = None) -> dict[str, Any]:
+    db = await get_db()
+    if now_ms is None:
+        now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+
+    sub_rows = await db.execute_fetchall(
+        """
+        SELECT tg_id, email, status, expiry_time_ms, expired_at, deleted_at
+        FROM subscription_logs
+        WHERE tg_id > 0
+        """
+    )
+    non_expired_paid_users: set[int] = set()
+    all_paid_log_users: set[int] = set()
+    # tg_id -> (expired_at_iso, email, status)
+    tracked_expired: dict[int, tuple[str, str, str]] = {}
+
+    for r in sub_rows:
+        uid = int(r["tg_id"])
+        all_paid_log_users.add(uid)
+        st = str(r["status"] or "")
+        exp_ms = int(r["expiry_time_ms"] or 0)
+
+        is_time_overdue = st == "active" and exp_ms > 0 and now_ms >= exp_ms
+        if st in ("active", "disabled", "suspended") and not is_time_overdue:
+            non_expired_paid_users.add(uid)
+            continue
+
+        exp_iso = str(r["expired_at"] or "")
+        if not exp_iso and is_time_overdue:
+            exp_iso = datetime.fromtimestamp(exp_ms / 1000, tz=timezone.utc).isoformat()
+        if not exp_iso:
+            continue
+
+        effective_status = "expired" if is_time_overdue else st
+        prev = tracked_expired.get(uid)
+        if not prev or exp_iso > prev[0]:
+            tracked_expired[uid] = (exp_iso, str(r["email"] or ""), effective_status)
 
     user_rows = await db.execute_fetchall(
         "SELECT tg_id, is_banned, test_used, last_test_at FROM users"
@@ -3432,6 +3899,8 @@ async def get_winback_candidates_data() -> dict[str, Any]:
 
     return {
         "tracked_expired": tracked_expired,
+        "non_expired_paid_users": non_expired_paid_users,
+        "all_paid_log_users": all_paid_log_users,
         "banned_ids": banned_ids,
         "test_users": test_users,
         "paid_buyer_ids": paid_buyer_ids,

@@ -7,14 +7,15 @@ from datetime import datetime, timedelta, timezone
 import db.database as database
 from db.models import (
     cleanup_expired_winback_codes,
-    clear_winback_expired_users,
     create_discount_code,
+    create_subscription_log,
     default_winback_config,
     get_winback_candidates_data,
     get_winback_config,
     get_winback_stats,
     list_winback_discount_codes,
-    record_winback_expired_user,
+    mark_subscription_deleted,
+    record_subscription_renewal,
     record_winback_log,
     set_winback_config,
     validate_discount_code,
@@ -39,21 +40,25 @@ def test_select_winback_targets_rules() -> None:
 
     candidates = {
         "banned_ids": {99},
+        "non_expired_paid_users": {4},
+        "all_paid_log_users": {1, 2, 3, 4, 5, 6, 7, 13, 99},
         "tracked_expired": {
-            # 1: expired 6 days ago (after enabled_at) -> ELIGIBLE
-            1: ((now - timedelta(days=6)).isoformat(), "u1_sub"),
+            # 1: expired 6 days ago, still on panel ('expired') -> ELIGIBLE + can_renew=True
+            1: ((now - timedelta(days=6)).isoformat(), "u1_sub", "expired"),
+            # 7: expired 6 days ago, auto-deleted ('deleted') -> ELIGIBLE + can_renew=False
+            7: ((now - timedelta(days=6)).isoformat(), "u7_sub", "deleted"),
             # 2: expired 3 days ago (< 5 days delay) -> NOT YET
-            2: ((now - timedelta(days=3)).isoformat(), "u2_sub"),
+            2: ((now - timedelta(days=3)).isoformat(), "u2_sub", "expired"),
             # 3: expired 20 days ago (before enabled_at) -> SKIPPED (old user guard)
-            3: ((now - timedelta(days=20)).isoformat(), "u3_sub"),
+            3: ((now - timedelta(days=20)).isoformat(), "u3_sub", "deleted"),
             # 4: expired 6 days ago, but has another active sub -> SKIPPED
-            4: ((now - timedelta(days=6)).isoformat(), "u4_sub"),
+            4: ((now - timedelta(days=6)).isoformat(), "u4_sub", "expired"),
             # 5: expired 6 days ago, already sent for this trigger_ref -> SKIPPED
-            5: ((now - timedelta(days=6)).isoformat(), "u5_sub"),
+            5: ((now - timedelta(days=6)).isoformat(), "u5_sub", "deleted"),
             # 6: expired 6 days ago, sent another winback 10 days ago (< 30d cooldown) -> SKIPPED
-            6: ((now - timedelta(days=6)).isoformat(), "u6_sub"),
+            6: ((now - timedelta(days=6)).isoformat(), "u6_sub", "deleted"),
             # 99: banned -> SKIPPED
-            99: ((now - timedelta(days=6)).isoformat(), "u99_sub"),
+            99: ((now - timedelta(days=6)).isoformat(), "u99_sub", "deleted"),
         },
         "test_users": [
             # 10: tested 50h ago, never bought -> ELIGIBLE
@@ -62,7 +67,7 @@ def test_select_winback_targets_rules() -> None:
             (11, (now - timedelta(hours=20)).isoformat()),
             # 12: tested 50h ago, already bought -> SKIPPED
             (12, (now - timedelta(hours=50)).isoformat()),
-            # 13: tested 50h ago, admin created manual paid sub -> SKIPPED
+            # 13: tested 50h ago, admin created manual paid sub (in all_paid_log_users) -> SKIPPED
             (13, (now - timedelta(hours=50)).isoformat()),
             # 14: tested 15 days ago (before enabled_at) -> SKIPPED
             (14, (now - timedelta(days=15)).isoformat()),
@@ -83,20 +88,20 @@ def test_select_winback_targets_rules() -> None:
     targets = select_winback_targets(
         cfg=cfg,
         candidates=candidates,
-        non_expired_paid_users={4},
-        all_paid_panel_users={4, 13},
         now_dt=now,
         global_discount_blocks_coupons=False,
     )
-    assert [(t[0], t[1]) for t in targets] == [(1, "expired"), (10, "test")]
+    assert [(t[0], t[1], t[4]) for t in targets] == [
+        (1, "expired", True),
+        (7, "expired", False),
+        (10, "test", False),
+    ]
 
     # Blocked during non-stackable global festival discount
     assert (
         select_winback_targets(
             cfg=cfg,
             candidates=candidates,
-            non_expired_paid_users={4},
-            all_paid_panel_users={4, 13},
             now_dt=now,
             global_discount_blocks_coupons=True,
         )
@@ -141,18 +146,37 @@ async def _test_winback_db_flow() -> None:
             assert saved["expired"]["enabled_at"] is not None
             assert saved["test"]["enabled_at"] is not None
 
-            # INSERT OR IGNORE preserves earliest expiry timestamp
-            await record_winback_expired_user(
-                501, "2026-06-01T00:00:00+00:00", "u501_a"
+            # Expired & auto-deleted sub in subscription_logs surfaces in winback candidates
+            await create_subscription_log(
+                tg_id=501,
+                email="u501_a",
+                total_gb=50,
+                duration_days=30,
+                expiry_time_ms=1_780_000_000_000,
+                status="expired",
+                expired_at="2026-06-01T00:00:00+00:00",
+                expire_reason="time",
             )
-            await record_winback_expired_user(
-                501, "2026-06-05T00:00:00+00:00", "u501_b"
+            await mark_subscription_deleted("u501_a", reason="auto_delete")
+            cand = await get_winback_candidates_data(now_ms=1_781_000_000_000)
+            assert cand["tracked_expired"][501] == (
+                "2026-06-01T00:00:00+00:00",
+                "u501_a",
+                "deleted",
             )
-            cand = await get_winback_candidates_data()
-            assert cand["tracked_expired"][501][0] == "2026-06-01T00:00:00+00:00"
+            assert 501 not in cand["non_expired_paid_users"]
+            assert 501 in cand["all_paid_log_users"]
 
-            await clear_winback_expired_users({501})
-            cand2 = await get_winback_candidates_data()
+            # Once renewed, user moves to non_expired_paid_users and leaves tracked_expired
+            await record_subscription_renewal(
+                email="u501_a",
+                total_gb=50,
+                duration_days=30,
+                expiry_time_ms=1_790_000_000_000,
+                limit_ip=1,
+            )
+            cand2 = await get_winback_candidates_data(now_ms=1_781_000_000_000)
+            assert 501 in cand2["non_expired_paid_users"]
             assert 501 not in cand2["tracked_expired"]
 
             # Create active & old-expired winback codes + validate user lock
@@ -175,13 +199,11 @@ async def _test_winback_db_flow() -> None:
             assert ok
             await record_winback_log(501, "expired", "WB-ACTIVE", "ref1")
 
-            # Allowed user passes; other user rejected
             valid_owner, _, _ = await validate_discount_code("WB-ACTIVE", tg_id=501)
             valid_other, _, _ = await validate_discount_code("WB-ACTIVE", tg_id=999)
             assert valid_owner is True
             assert valid_other is False
 
-            # Old unused expired code gets cleaned up
             await create_discount_code(
                 "WB-OLDEXP",
                 15,

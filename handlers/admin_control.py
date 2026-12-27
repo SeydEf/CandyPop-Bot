@@ -12553,6 +12553,12 @@ async def admin_ip_confirm_reactivate(callback: types.CallbackQuery, bot: Bot) -
             await xui_api.update_client(email, update_data)
 
         await reset_ip_violations(email)
+        try:
+            from db.models import update_subscription_log
+
+            await update_subscription_log(email, status="active")
+        except Exception:
+            pass
 
         tg_id = 0
         if client_full:
@@ -12638,6 +12644,12 @@ async def admin_ip_confirm_delete(callback: types.CallbackQuery, bot: Bot) -> No
 
         await xui_api.delete_client(email)
         await reset_ip_violations(email)
+        try:
+            from db.models import mark_subscription_deleted
+
+            await mark_subscription_deleted(email, reason="ip_violation_delete")
+        except Exception:
+            pass
 
         if tg_id > 0:
             try:
@@ -13036,6 +13048,12 @@ async def admin_ip_unban_all_do(callback: types.CallbackQuery, bot: Bot) -> None
                         pass
 
             await reset_ip_violations(email)
+            try:
+                from db.models import update_subscription_log
+
+                await update_subscription_log(email, status="active")
+            except Exception:
+                pass
             success_count += 1
         except Exception as e:
             logger.exception("Failed to bulk unban %s: %s", email, e)

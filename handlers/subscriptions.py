@@ -676,6 +676,12 @@ async def regen_execute(callback: types.CallbackQuery) -> None:
 
     try:
         await xui_api.update_client(email, update_data)
+        try:
+            from db.models import update_subscription_log
+
+            await update_subscription_log(email, sub_id=new_sub_id)
+        except Exception:
+            pass
 
         info = await _build_dashboard_info(email)
         if info:
@@ -724,6 +730,12 @@ async def delete_execute(callback: types.CallbackQuery) -> None:
 
     try:
         await xui_api.delete_client(email)
+        try:
+            from db.models import mark_subscription_deleted
+
+            await mark_subscription_deleted(email, reason="user_delete")
+        except Exception:
+            pass
         await callback.answer("🗑 سرویس با موفقیت حذف شد.", show_alert=True)
     except Exception:
         logger.exception("Failed to delete client %s from X-UI", email)

@@ -596,8 +596,9 @@ async def _render_user_dashboard(
         page_num = list_page if list_page is not None else 0
         back_btn_callback = f"admin_users_list_{page_num}"
 
-    from db.models import has_admin_permission
+    from db.models import get_user_subscription_logs_counts, has_admin_permission
 
+    sub_log_counts = await get_user_subscription_logs_counts(tg_id)
     admin_id = event.from_user.id if event.from_user else 0
     can_ban = await has_admin_permission(admin_id, "ban_users")
     can_msg = await has_admin_permission(admin_id, "send_user_message")
@@ -607,6 +608,12 @@ async def _render_user_dashboard(
             InlineKeyboardButton(
                 text=f"📱 اشتراک‌های کاربر ({to_persian_digits(subs_count)} اشتراک)",
                 callback_data=f"admin_user_subs_{tg_id}_0",
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text=f"📜 سوابق اشتراک‌های کاربر ({to_persian_digits(sub_log_counts['all'])})",
+                callback_data=f"admin_user_sub_logs_{tg_id}_all_0",
             )
         ],
         [
@@ -815,9 +822,16 @@ async def admin_sub_gb_save(message: types.Message, state: FSMContext) -> None:
 
     try:
         await xui_api.update_client(email, update_data)
-        from db.models import clear_notified_alerts
+        from db.models import clear_notified_alerts, update_subscription_log
 
         await clear_notified_alerts(email)
+        await update_subscription_log(
+            email,
+            total_gb=round(new_total_gb, 2) if new_total_gb > 0 else 0.0,
+            status="active",
+            expired_at=None,
+            expire_reason="",
+        )
         await state.clear()
         await _render_sub_dashboard(
             message,
@@ -942,9 +956,16 @@ async def admin_sub_days_save(message: types.Message, state: FSMContext) -> None
 
     try:
         await xui_api.update_client(email, update_data)
-        from db.models import clear_notified_alerts
+        from db.models import clear_notified_alerts, update_subscription_log
 
         await clear_notified_alerts(email)
+        await update_subscription_log(
+            email,
+            expiry_time_ms=new_expiry_ms,
+            status="active",
+            expired_at=None,
+            expire_reason="",
+        )
         await state.clear()
         await _render_sub_dashboard(
             message,
@@ -1041,6 +1062,9 @@ async def admin_sub_ip_save(message: types.Message, state: FSMContext) -> None:
 
     try:
         await xui_api.update_client(email, update_data)
+        from db.models import update_subscription_log
+
+        await update_subscription_log(email, limit_ip=limit_ip)
         await state.clear()
         await _render_sub_dashboard(
             message,
@@ -1412,6 +1436,9 @@ async def admin_sub_tgid_clear(
 
     try:
         await xui_api.update_client(email, update_data)
+        from db.models import update_subscription_log
+
+        await update_subscription_log(email, tg_id=0)
         notice = "✅ <b>اتصال کاربر به اشتراک لغو شد (بدون کاربر).</b>"
     except Exception as e:
         logger.error("Failed to clear tgId for %s: %s", email, e)
@@ -1494,6 +1521,9 @@ async def admin_sub_tgid_save(message: types.Message, state: FSMContext) -> None
 
     try:
         await xui_api.update_client(email, update_data)
+        from db.models import update_subscription_log
+
+        await update_subscription_log(email, tg_id=target_tg_id)
         await _clear_fsm_keep_nav(state)
         if target_tg_id > 0:
             notice = f"✅ <b>اشتراک با موفقیت به کاربر <code>{target_tg_id}</code>{target_name_info} منتسب شد.</b>"
@@ -1525,6 +1555,11 @@ async def admin_sub_toggle_enable(
 
     try:
         await xui_api.update_client(email, update_data)
+        from db.models import update_subscription_log
+
+        await update_subscription_log(
+            email, status="active" if new_enable else "disabled"
+        )
         status_msg = "فعال" if new_enable else "غیرفعال"
         notice = f"✅ <b>اشتراک «{email}» {status_msg} گردید.</b>"
     except Exception as e:
@@ -1662,6 +1697,9 @@ async def admin_sub_delete(callback: types.CallbackQuery, state: FSMContext) -> 
     delete_success = False
     try:
         await xui_api.delete_client(email)
+        from db.models import mark_subscription_deleted
+
+        await mark_subscription_deleted(email, reason="admin_delete")
         delete_success = True
         await callback.answer(f"✅ اشتراک «{email}» با موفقیت حذف شد.", show_alert=True)
     except Exception as e:
@@ -2711,6 +2749,24 @@ async def admin_user_create_sub_dur_save(
         client = await xui_api.get_client(email)
         sub_id = client.get("subId", "") if client else ""
         sub_link = f"{SUB_BASE_URL}/{sub_id}" if sub_id else "نامشخص"
+
+        try:
+            from db.models import create_subscription_log
+
+            await create_subscription_log(
+                tg_id=tg_id,
+                email=email,
+                total_gb=gb_val,
+                duration_days=dur_val,
+                expiry_time_ms=expiry_ms,
+                limit_ip=0,
+                sub_id=sub_id,
+                source="admin_create",
+            )
+        except Exception as log_err:
+            logger.warning(
+                "Failed to record subscription_log for %s: %s", email, log_err
+            )
 
         vol_label = await format_volume_label(gb_val, with_fair_policy=True)
         is_sub_unlimited = await is_unlimited_volume(gb_val)
@@ -4563,3 +4619,335 @@ async def admin_cdate_sub_select(
         manage_user_id=None,
     )
     await _render_sub_dashboard(callback, emails[idx], state)
+
+
+_SUB_LOG_SOURCE_LABELS: dict[str, str] = {
+    "purchase": "🛒 خرید کاربر",
+    "admin_create": "🛠 ساخت دستی ادمین",
+    "imported": "📥 ایمپورت اولیه",
+    "panel_sync": "🔄 همگام‌سازی پنل",
+}
+
+_SUB_LOG_EXPIRE_REASONS: dict[str, str] = {
+    "time": "پایان مهلت زمانی",
+    "volume": "اتمام حجم ترافیک",
+}
+
+_SUB_LOG_DELETE_REASONS: dict[str, str] = {
+    "auto_delete": "حذف خودکار پس از انقضا",
+    "user_delete": "حذف توسط کاربر",
+    "admin_delete": "حذف توسط ادمین",
+    "ip_violation_delete": "حذف به‌دلیل تخلف IP",
+    "panel_removed": "حذف از پنل 3x-ui",
+    "historical_import": "سابقه قدیمی (حذف‌شده پیش از ایمپورت)",
+}
+
+
+def _sub_log_status_badge(log: dict[str, Any]) -> tuple[str, str]:
+    status = str(log.get("status") or "active")
+    exp_ms = int(log.get("expiry_time_ms") or 0)
+    if status == "active":
+        if exp_ms < 0:
+            return "⏳", "فعال (در انتظار اولین اتصال)"
+        return "🟢", "فعال"
+    if status == "expired":
+        reason = _SUB_LOG_EXPIRE_REASONS.get(str(log.get("expire_reason") or ""), "")
+        return "⌛️", f"منقضی‌شده ({reason})" if reason else "منقضی‌شده"
+    if status == "suspended":
+        return "🚫", "تعلیق‌شده"
+    if status == "disabled":
+        return "🔴", "غیرفعال"
+    if status == "deleted":
+        return "🗑", "حذف‌شده"
+    return "⚪️", status
+
+
+async def _render_user_sub_logs_list(
+    callback: types.CallbackQuery,
+    tg_id: int,
+    status_filter: str = "all",
+    page: int = 0,
+) -> None:
+    import html
+
+    from db.models import (
+        get_user_subscription_logs_counts,
+        get_user_subscription_logs_paginated,
+    )
+
+    page_size = 5
+    counts = await get_user_subscription_logs_counts(tg_id)
+    rows, total = await get_user_subscription_logs_paginated(
+        tg_id=tg_id, status_filter=status_filter, page=page, page_size=page_size
+    )
+    total_pages = max(1, (total + page_size - 1) // page_size)
+    page = max(0, min(page, total_pages - 1))
+
+    filter_titles = {
+        "all": "همه سوابق",
+        "active": "اشتراک‌های فعال",
+        "ended": "منقضی و حذف‌شده",
+    }
+    lines = [
+        f"📜 <b>سوابق اشتراک‌های کاربر</b> <code>{tg_id}</code>",
+        f"🔍 <b>فیلتر:</b> {filter_titles.get(status_filter, 'همه')} "
+        f"({to_persian_digits(total)} مورد | صفحه {to_persian_digits(page + 1)} از {to_persian_digits(total_pages)})\n",
+    ]
+
+    kb_rows: list[list[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton(
+                text=f"{'✅ ' if status_filter == 'all' else ''}همه ({to_persian_digits(counts['all'])})",
+                callback_data=f"admin_user_sub_logs_{tg_id}_all_0",
+                style="primary" if status_filter == "all" else None,
+            ),
+            InlineKeyboardButton(
+                text=f"{'✅ ' if status_filter == 'active' else ''}🟢 فعال ({to_persian_digits(counts['active'])})",
+                callback_data=f"admin_user_sub_logs_{tg_id}_active_0",
+                style="primary" if status_filter == "active" else None,
+            ),
+            InlineKeyboardButton(
+                text=f"{'✅ ' if status_filter == 'ended' else ''}⌛️ پایان‌یافته ({to_persian_digits(counts['ended'])})",
+                callback_data=f"admin_user_sub_logs_{tg_id}_ended_0",
+                style="primary" if status_filter == "ended" else None,
+            ),
+        ]
+    ]
+
+    if not rows:
+        lines.append("<i>هیچ سابقه‌ای در این دسته ثبت نشده است.</i>")
+    else:
+        for log in rows:
+            icon, badge = _sub_log_status_badge(log)
+            em = html.escape(str(log["email"]))
+            gb = float(log.get("total_gb") or 0)
+            vol_str = format_size_gb(gb) if gb > 0 else "نامحدود"
+            created_str = (
+                format_datetime(log.get("created_at"))
+                if log.get("created_at")
+                else "نامشخص"
+            )
+            renews = int(log.get("renew_count") or 0)
+            renew_part = (
+                f" | 🔄 {to_persian_digits(renews)} تمدید" if renews > 0 else ""
+            )
+            lines.append(
+                f"{icon} <code>{em}</code> — <b>{badge}</b>\n"
+                f"   📊 {vol_str}{renew_part} | 📅 {created_str}"
+            )
+            kb_rows.append(
+                [
+                    InlineKeyboardButton(
+                        text=f"{icon} {log['email']} ({vol_str})",
+                        callback_data=f"admin_sub_log_view_{log['id']}_{status_filter}_{page}",
+                    )
+                ]
+            )
+
+    nav_row: list[InlineKeyboardButton] = []
+    if page > 0:
+        nav_row.append(
+            InlineKeyboardButton(
+                text="⬅️ صفحه قبل",
+                callback_data=f"admin_user_sub_logs_{tg_id}_{status_filter}_{page - 1}",
+            )
+        )
+    if page + 1 < total_pages:
+        nav_row.append(
+            InlineKeyboardButton(
+                text="صفحه بعد ➡️",
+                callback_data=f"admin_user_sub_logs_{tg_id}_{status_filter}_{page + 1}",
+            )
+        )
+    if nav_row:
+        kb_rows.append(nav_row)
+
+    kb_rows.append(
+        [
+            InlineKeyboardButton(
+                text="🔙 بازگشت به مدیریت کاربر",
+                callback_data=f"admin_manage_user_{tg_id}",
+            )
+        ]
+    )
+
+    await safe_edit_text(
+        callback.message,
+        "\n".join(lines),
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=kb_rows),
+        parse_mode="HTML",
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("admin_user_sub_logs_"))
+async def admin_user_sub_logs_handler(
+    callback: types.CallbackQuery, state: FSMContext
+) -> None:
+    if not await _is_admin(callback):
+        return
+    parts = (callback.data or "").split("_")
+    # admin_user_sub_logs_{tg_id}_{filter}_{page}
+    try:
+        tg_id = int(parts[4])
+        status_filter = parts[5]
+        page = int(parts[6])
+    except (IndexError, ValueError):
+        await callback.answer("❌ درخواست نامعتبر است.", show_alert=True)
+        return
+
+    if status_filter not in ("all", "active", "ended"):
+        status_filter = "all"
+    await _render_user_sub_logs_list(callback, tg_id, status_filter, page)
+
+
+@router.callback_query(F.data.startswith("admin_sub_log_view_"))
+async def admin_sub_log_detail_handler(
+    callback: types.CallbackQuery, state: FSMContext
+) -> None:
+    if not await _is_admin(callback):
+        return
+    parts = (callback.data or "").split("_")
+    # admin_sub_log_view_{log_id}_{filter}_{page}
+    try:
+        log_id = int(parts[4])
+        status_filter = parts[5] if len(parts) > 5 else "all"
+        page = int(parts[6]) if len(parts) > 6 else 0
+    except (IndexError, ValueError):
+        await callback.answer("❌ درخواست نامعتبر است.", show_alert=True)
+        return
+
+    import html
+
+    from db.models import get_subscription_log_by_id
+    from utils.formatting import format_remaining_days, format_size
+
+    log = await get_subscription_log_by_id(log_id)
+    if not log:
+        await callback.answer("❌ این سابقه یافت نشد.", show_alert=True)
+        return
+
+    icon, badge = _sub_log_status_badge(log)
+    em = html.escape(str(log["email"]))
+    orig_em = html.escape(str(log.get("original_email") or log["email"]))
+    source_str = _SUB_LOG_SOURCE_LABELS.get(
+        str(log.get("source") or ""), str(log.get("source") or "نامشخص")
+    )
+    gb = float(log.get("total_gb") or 0)
+    vol_str = format_size_gb(gb) if gb > 0 else "♾️ نامحدود"
+    used_str = format_size(int(log.get("used_bytes") or 0))
+    dur_days = int(log.get("duration_days") or 0)
+    dur_str = f"{to_persian_digits(dur_days)} روز" if dur_days > 0 else "نامشخص"
+    limit_ip = int(log.get("limit_ip") or 0)
+    ip_str = f"{to_persian_digits(limit_ip)} کاربر" if limit_ip > 0 else "نامحدود"
+    renew_count = int(log.get("renew_count") or 0)
+    exp_ms = int(log.get("expiry_time_ms") or 0)
+
+    if exp_ms < 0:
+        expiry_str = format_remaining_days(exp_ms)
+    elif exp_ms > 0:
+        from datetime import datetime, timezone
+
+        exp_iso = datetime.fromtimestamp(exp_ms / 1000, tz=timezone.utc).isoformat()
+        expiry_str = f"{format_datetime(exp_iso)} ({format_remaining_days(exp_ms)})"
+    else:
+        expiry_str = "نامحدود"
+
+    lines = [
+        "📜 <b>جزئیات سابقه اشتراک</b>\n",
+        f"🏷 <b>نام سرویس:</b> <code>{em}</code>",
+    ]
+    if orig_em != em:
+        lines.append(f"🪪 <b>نام اولیه:</b> <code>{orig_em}</code>")
+    lines.extend(
+        [
+            f"🔘 <b>وضعیت:</b> {icon} <b>{badge}</b>",
+            f"📌 <b>منبع ثبت:</b> {source_str}",
+            f"📊 <b>حجم:</b> {vol_str} (مصرف ثبت‌شده: {used_str})",
+            f"⏱ <b>مدت پلن:</b> {dur_str} | 👥 <b>سقف کاربر:</b> {ip_str}",
+            f"🔄 <b>تعداد تمدید:</b> {to_persian_digits(renew_count)} بار",
+            f"📅 <b>تاریخ ساخت:</b> {format_datetime(log.get('created_at')) if log.get('created_at') else 'نامشخص'}",
+            f"⏳ <b>انقضا:</b> {expiry_str}",
+        ]
+    )
+    if log.get("last_renewed_at"):
+        lines.append(f"♻️ <b>آخرین تمدید:</b> {format_datetime(log['last_renewed_at'])}")
+    if log.get("expired_at"):
+        exp_reason = _SUB_LOG_EXPIRE_REASONS.get(
+            str(log.get("expire_reason") or ""), ""
+        )
+        reason_suffix = f" ({exp_reason})" if exp_reason else ""
+        lines.append(
+            f"⌛️ <b>زمان انقضا:</b> {format_datetime(log['expired_at'])}{reason_suffix}"
+        )
+    if log.get("deleted_at"):
+        del_reason = _SUB_LOG_DELETE_REASONS.get(
+            str(log.get("delete_reason") or ""),
+            str(log.get("delete_reason") or "نامشخص"),
+        )
+        lines.append(
+            f"🗑 <b>زمان حذف:</b> {format_datetime(log['deleted_at'])} ({del_reason})"
+        )
+    if log.get("invoice_id"):
+        lines.append(
+            f"🧾 <b>شناسه فاکتور:</b> <code>{html.escape(str(log['invoice_id']))}</code>"
+        )
+
+    kb_rows: list[list[InlineKeyboardButton]] = []
+    if str(log.get("status") or "") != "deleted":
+        kb_rows.append(
+            [
+                InlineKeyboardButton(
+                    text="⚙️ مدیریت این سرویس روی سرور",
+                    callback_data=f"admin_sub_log_open_{log_id}_{status_filter}_{page}",
+                    style="primary",
+                )
+            ]
+        )
+
+    tg_id = int(log["tg_id"])
+    kb_rows.append(
+        [
+            InlineKeyboardButton(
+                text="🔙 بازگشت به سوابق اشتراک‌ها",
+                callback_data=f"admin_user_sub_logs_{tg_id}_{status_filter}_{page}",
+            )
+        ]
+    )
+
+    await safe_edit_text(
+        callback.message,
+        "\n".join(lines),
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=kb_rows),
+        parse_mode="HTML",
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("admin_sub_log_open_"))
+async def admin_sub_log_open_live(
+    callback: types.CallbackQuery, state: FSMContext
+) -> None:
+    if not await _is_admin(callback):
+        return
+    parts = (callback.data or "").split("_")
+    try:
+        log_id = int(parts[4])
+        status_filter = parts[5] if len(parts) > 5 else "all"
+        page = int(parts[6]) if len(parts) > 6 else 0
+    except (IndexError, ValueError):
+        await callback.answer("❌ درخواست نامعتبر است.", show_alert=True)
+        return
+
+    from db.models import get_subscription_log_by_id
+
+    log = await get_subscription_log_by_id(log_id)
+    if not log:
+        await callback.answer("❌ این سابقه یافت نشد.", show_alert=True)
+        return
+
+    await state.update_data(
+        sub_back_callback=f"admin_sub_log_view_{log_id}_{status_filter}_{page}",
+        manage_user_id=int(log["tg_id"]),
+    )
+    await _render_sub_dashboard(callback, str(log["email"]), state)

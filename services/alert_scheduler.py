@@ -15,7 +15,6 @@ from aiogram.types import CopyTextButton, InlineKeyboardButton, InlineKeyboardMa
 from db.models import (
     cleanup_expired_winback_codes,
     clear_notified_alerts,
-    clear_winback_expired_users,
     create_discount_code,
     delete_discount_code,
     get_alert_config,
@@ -25,12 +24,13 @@ from db.models import (
     get_winback_candidates_data,
     get_winback_config,
     is_global_discount_active,
+    mark_subscription_deleted,
     record_notified_alert,
     record_scheduler_run,
-    record_winback_expired_user,
     record_winback_log,
     remove_notified_alerts,
     resolve_client_tg_id,
+    sync_subscription_logs_from_clients,
 )
 from services import xui_api
 from utils.formatting import format_detailed_traffic, format_price, to_persian_digits
@@ -56,6 +56,7 @@ async def _process_single_client(
     semaphore: asyncio.Semaphore,
     renewal_discount_enabled: bool = False,
     renewal_discount_percent: int = 0,
+    deleted_emails: set[str] | None = None,
 ) -> None:
     async with semaphore:
         email = client.get("email", "")
@@ -261,6 +262,31 @@ async def _process_single_client(
                             auto_delete_days,
                         )
                         await xui_api.delete_client(email)
+                        if deleted_emails is not None:
+                            deleted_emails.add(email)
+                        if is_time_expired and expiry_time > 0:
+                            exp_iso = datetime.fromtimestamp(
+                                expiry_time / 1000, tz=timezone.utc
+                            ).isoformat()
+                            exp_reason = "time"
+                        else:
+                            notified_ts = notified_map.get((email, "expired_notice"))
+                            exp_iso = (
+                                datetime.fromtimestamp(
+                                    notified_ts, tz=timezone.utc
+                                ).isoformat()
+                                if notified_ts
+                                else datetime.fromtimestamp(
+                                    now_ms / 1000, tz=timezone.utc
+                                ).isoformat()
+                            )
+                            exp_reason = "volume"
+                        await mark_subscription_deleted(
+                            email,
+                            reason="auto_delete",
+                            expired_at=exp_iso,
+                            expire_reason=exp_reason,
+                        )
                         await clear_notified_alerts(email)
                         client_alerts.clear()
 
@@ -430,23 +456,26 @@ def format_winback_message(
 def select_winback_targets(
     cfg: dict[str, Any],
     candidates: dict[str, Any],
-    non_expired_paid_users: set[int],
-    all_paid_panel_users: set[int],
     now_dt: datetime,
     global_discount_blocks_coupons: bool = False,
-) -> list[tuple[int, str, str, str]]:
+) -> list[tuple[int, str, str, str, bool]]:
     if not cfg.get("enabled", False) or global_discount_blocks_coupons:
         return []
 
     banned_ids: set[int] = candidates.get("banned_ids", set())
-    tracked_expired: dict[int, tuple[str, str]] = candidates.get("tracked_expired", {})
+    non_expired_paid_users: set[int] = candidates.get("non_expired_paid_users", set())
+    all_paid_log_users: set[int] = candidates.get("all_paid_log_users", set())
+    tracked_expired: dict[int, tuple[str, str, str]] = candidates.get(
+        "tracked_expired", {}
+    )
     test_users: list[tuple[int, str]] = candidates.get("test_users", [])
     paid_buyer_ids: set[int] = candidates.get("paid_buyer_ids", set())
     recent_logs: dict[tuple[int, str], tuple[str, set[str]]] = candidates.get(
         "recent_logs", {}
     )
 
-    targets: list[tuple[int, str, str, str]] = []
+    # (tg_id, scenario, trigger_ref, last_email, can_renew_directly)
+    targets: list[tuple[int, str, str, str, bool]] = []
 
     exp_cfg = cfg.get("expired") or {}
     if exp_cfg.get("enabled", False):
@@ -454,7 +483,7 @@ def select_winback_targets(
         delay_td = timedelta(days=max(1, int(exp_cfg.get("delay_days", 5))))
         cooldown_td = timedelta(days=max(0, int(exp_cfg.get("cooldown_days", 30))))
 
-        for tg_id, (expired_at_iso, last_email) in tracked_expired.items():
+        for tg_id, (expired_at_iso, last_email, last_status) in tracked_expired.items():
             if tg_id in banned_ids or tg_id in non_expired_paid_users:
                 continue
             exp_dt = _parse_utc_iso(expired_at_iso)
@@ -471,7 +500,8 @@ def select_winback_targets(
             if last_sent_dt and cooldown_td.total_seconds() > 0:
                 if now_dt - last_sent_dt < cooldown_td:
                     continue
-            targets.append((tg_id, "expired", expired_at_iso, last_email))
+            can_renew = bool(last_email) and last_status == "expired"
+            targets.append((tg_id, "expired", expired_at_iso, last_email, can_renew))
 
     test_cfg = cfg.get("test") or {}
     if test_cfg.get("enabled", False):
@@ -483,7 +513,7 @@ def select_winback_targets(
             if (
                 tg_id in banned_ids
                 or tg_id in paid_buyer_ids
-                or tg_id in all_paid_panel_users
+                or tg_id in all_paid_log_users
             ):
                 continue
             test_dt = _parse_utc_iso(last_test_at_iso)
@@ -500,74 +530,17 @@ def select_winback_targets(
             if last_sent_dt and cooldown_td.total_seconds() > 0:
                 if now_dt - last_sent_dt < cooldown_td:
                     continue
-            targets.append((tg_id, "test", last_test_at_iso, ""))
+            targets.append((tg_id, "test", last_test_at_iso, "", False))
 
     return targets
 
 
-async def process_winback_campaigns(
-    bot: Bot,
-    clients: list[dict[str, Any]],
-    now_ms: int,
-    notified_map: dict[tuple[str, str], float],
-) -> None:
+async def process_winback_campaigns(bot: Bot, now_ms: int) -> None:
     cfg = await get_winback_config()
     if not cfg.get("enabled", False):
         return
 
-    # Guard against X-UI outage where list_clients() returns [] instead of raising.
-    if not clients:
-        try:
-            await xui_api.list_inbounds()
-        except Exception as e:
-            logger.warning("Skipping winback check; X-UI unreachable: %s", e)
-            return
-
     now_dt = datetime.fromtimestamp(now_ms / 1000, tz=timezone.utc)
-    non_expired_paid_users: set[int] = set()
-    all_paid_panel_users: set[int] = set()
-    expired_panel_map: dict[int, tuple[str, str]] = {}
-    existing_emails: set[str] = set()
-
-    for c in clients:
-        email = str(c.get("email") or "")
-        if not email:
-            continue
-        existing_emails.add(email)
-        if "_test" in email:
-            continue
-        tg_id = await resolve_client_tg_id(c)
-        if not tg_id:
-            continue
-        all_paid_panel_users.add(tg_id)
-
-        total = c.get("totalGB", 0) or 0
-        used = (c.get("up", 0) or 0) + (c.get("down", 0) or 0)
-        expiry_time = c.get("expiryTime", 0) or 0
-        is_vol_exp = total > 0 and used >= total
-        is_time_exp = expiry_time > 0 and now_ms >= expiry_time
-
-        if is_vol_exp or is_time_exp:
-            if is_time_exp and expiry_time > 0:
-                exp_iso = datetime.fromtimestamp(
-                    expiry_time / 1000, tz=timezone.utc
-                ).isoformat()
-            else:
-                notified_ts = notified_map.get((email, "expired_notice"))
-                exp_iso = (
-                    datetime.fromtimestamp(notified_ts, tz=timezone.utc).isoformat()
-                    if notified_ts
-                    else now_dt.isoformat()
-                )
-            expired_panel_map.setdefault(tg_id, (exp_iso, email))
-        else:
-            non_expired_paid_users.add(tg_id)
-
-    await clear_winback_expired_users(non_expired_paid_users)
-    for tg_id, (exp_iso, email) in expired_panel_map.items():
-        if tg_id not in non_expired_paid_users:
-            await record_winback_expired_user(tg_id, exp_iso, email)
-
     await cleanup_expired_winback_codes(grace_days=7)
 
     g_cfg = await get_global_discount_config()
@@ -575,17 +548,15 @@ async def process_winback_campaigns(
         "allow_coupon_stack", False
     )
 
-    candidates = await get_winback_candidates_data()
+    candidates = await get_winback_candidates_data(now_ms=now_ms)
     targets = select_winback_targets(
         cfg=cfg,
         candidates=candidates,
-        non_expired_paid_users=non_expired_paid_users,
-        all_paid_panel_users=all_paid_panel_users,
         now_dt=now_dt,
         global_discount_blocks_coupons=blocks_coupons,
     )
 
-    for tg_id, scenario, trigger_ref, last_email in targets:
+    for tg_id, scenario, trigger_ref, last_email, can_renew in targets:
         sc_cfg = cfg[scenario]
         disc_type = sc_cfg.get("discount_type", "percent")
         amount = int(sc_cfg.get("amount", 15) or 15)
@@ -631,7 +602,7 @@ async def process_winback_campaigns(
         )
 
         action_row: list[InlineKeyboardButton] = []
-        if scenario == "expired" and last_email and last_email in existing_emails:
+        if scenario == "expired" and can_renew and last_email:
             action_row.append(
                 InlineKeyboardButton(
                     text="🔄 تمدید اشتراک",
@@ -704,6 +675,7 @@ async def check_and_send_alerts(bot: Bot) -> None:
         for em, alert_type in notified_map.keys():
             email_alerts.setdefault(em, set()).add(alert_type)
 
+        deleted_emails: set[str] = set()
         if clients:
             semaphore = asyncio.Semaphore(CONCURRENCY_LIMIT)
             tasks = [
@@ -723,18 +695,36 @@ async def check_and_send_alerts(bot: Bot) -> None:
                     semaphore=semaphore,
                     renewal_discount_enabled=renewal_discount_enabled,
                     renewal_discount_percent=renewal_discount_percent,
+                    deleted_emails=deleted_emails,
                 )
                 for c in clients
             ]
             await asyncio.gather(*tasks, return_exceptions=True)
 
+        # Sync panel state into subscription_logs only if X-UI is reachable.
+        xui_reachable = bool(clients)
+        if not xui_reachable:
+            try:
+                await xui_api.list_inbounds()
+                xui_reachable = True
+            except Exception as e:
+                logger.warning(
+                    "Skipping subscription_logs panel sync; X-UI unreachable: %s", e
+                )
+
+        if xui_reachable:
+            try:
+                remaining_clients = [
+                    c for c in (clients or []) if c.get("email") not in deleted_emails
+                ]
+                await sync_subscription_logs_from_clients(
+                    remaining_clients, now_ms, notified_map
+                )
+            except Exception as e:
+                logger.error("Error syncing subscription_logs from panel: %s", e)
+
         try:
-            await process_winback_campaigns(
-                bot=bot,
-                clients=clients or [],
-                now_ms=now_ms,
-                notified_map=notified_map,
-            )
+            await process_winback_campaigns(bot=bot, now_ms=now_ms)
         except Exception as e:
             logger.error("Error in winback campaigns check: %s", e)
 

@@ -78,6 +78,24 @@ async def activate_fresh_plan(
     except Exception as e:
         logger.warning("Failed to clear notified alerts for %s: %s", email, e)
 
+    try:
+        from db.models import record_subscription_renewal, resolve_client_tg_id
+
+        resolved_tg = tg_id or await resolve_client_tg_id(client)
+        await record_subscription_renewal(
+            email=email,
+            total_gb=float(data_gb),
+            duration_days=duration_days,
+            expiry_time_ms=new_expiry_ms,
+            limit_ip=users_count,
+            tg_id=resolved_tg or None,
+            reset_used=True,
+        )
+    except Exception as e:
+        logger.warning(
+            "Failed to update subscription_log on fresh renewal %s: %s", email, e
+        )
+
     return res
 
 
@@ -219,6 +237,24 @@ async def activate_reserved_renewal(
     await xui_api.update_client(email, client)
     await clear_notified_alerts(email)
     await mark_reserved_renewal_activated(email, activation_type=activation_type)
+
+    try:
+        from db.models import record_subscription_renewal
+
+        await record_subscription_renewal(
+            email=email,
+            total_gb=float(data_gb),
+            duration_days=total_duration_days,
+            expiry_time_ms=new_expiry_ms,
+            limit_ip=users_count,
+            tg_id=tg_id or None,
+            invoice_id=reserved.get("invoice_id"),
+            reset_used=True,
+        )
+    except Exception as e:
+        logger.warning(
+            "Failed to update subscription_log on reserved activation %s: %s", email, e
+        )
 
     sub_id = client.get("subId", "")
     sub_link = _build_sub_link(sub_id)

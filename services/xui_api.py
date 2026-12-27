@@ -341,11 +341,27 @@ async def renew_client(
     res = await update_client(email, client)
 
     try:
-        from db.models import clear_notified_alerts
+        from db.models import (
+            clear_notified_alerts,
+            record_subscription_renewal,
+            resolve_client_tg_id,
+        )
 
         await clear_notified_alerts(email)
+        resolved_tg = await resolve_client_tg_id(client)
+        new_total_gb = (
+            round(new_total_bytes / (1024**3), 2) if new_total_bytes > 0 else 0.0
+        )
+        await record_subscription_renewal(
+            email=email,
+            total_gb=new_total_gb,
+            duration_days=duration_days,
+            expiry_time_ms=new_expiry_ms,
+            limit_ip=users_count or None,
+            tg_id=resolved_tg or None,
+        )
     except Exception as e:
-        logger.warning("Failed to clear notified alerts for %s: %s", email, e)
+        logger.warning("Failed to update alerts/log for %s: %s", email, e)
 
     return res
 
@@ -490,6 +506,18 @@ async def bulk_grant_volume(extra_gb: int, bot: Any | None = None) -> tuple[int,
             update_data["totalGB"] = new_gb_bytes
             await update_client(email, update_data)
 
+            try:
+                from db.models import update_subscription_log
+
+                await update_subscription_log(
+                    email,
+                    total_gb=round(new_gb_bytes / (1024**3), 2)
+                    if new_gb_bytes > 0
+                    else 0.0,
+                )
+            except Exception:
+                pass
+
             success_count += 1
 
             if bot:
@@ -553,6 +581,13 @@ async def bulk_grant_duration(
             update_data["expiryTime"] = new_expiry
             await update_client(email, update_data)
 
+            try:
+                from db.models import update_subscription_log
+
+                await update_subscription_log(email, expiry_time_ms=new_expiry)
+            except Exception:
+                pass
+
             success_count += 1
 
             if bot:
@@ -599,6 +634,14 @@ async def set_user_clients_enable(tg_id: int, enable: bool) -> tuple[int, int]:
                 continue
             client_full["enable"] = enable
             await update_client(email, client_full)
+            try:
+                from db.models import update_subscription_log
+
+                await update_subscription_log(
+                    email, status="active" if enable else "suspended"
+                )
+            except Exception:
+                pass
             success_count += 1
         except Exception as e:
             logger.warning(

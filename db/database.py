@@ -152,11 +152,34 @@ async def init_db() -> None:
         CREATE INDEX IF NOT EXISTS idx_bank_sms_fingerprint ON bank_sms_transactions(fingerprint);
         CREATE INDEX IF NOT EXISTS idx_bank_sms_amount ON bank_sms_transactions(amount_toman);
 
-        CREATE TABLE IF NOT EXISTS winback_tracking (
-            tg_id            INTEGER PRIMARY KEY,
-            last_expired_at  TEXT NOT NULL,
-            last_email       TEXT NOT NULL DEFAULT ''
+        CREATE TABLE IF NOT EXISTS subscription_logs (
+            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            tg_id           INTEGER NOT NULL,
+            email           TEXT NOT NULL UNIQUE,
+            original_email  TEXT NOT NULL,
+            sub_id          TEXT NOT NULL DEFAULT '',
+            source          TEXT NOT NULL DEFAULT 'purchase',
+            invoice_id      TEXT,
+            total_gb        REAL NOT NULL DEFAULT 0,
+            used_bytes      INTEGER NOT NULL DEFAULT 0,
+            duration_days   INTEGER NOT NULL DEFAULT 0,
+            limit_ip        INTEGER NOT NULL DEFAULT 1,
+            expiry_time_ms  INTEGER NOT NULL DEFAULT 0,
+            status          TEXT NOT NULL DEFAULT 'active',
+            renew_count     INTEGER NOT NULL DEFAULT 0,
+            created_at      TEXT NOT NULL DEFAULT (datetime('now')),
+            updated_at      TEXT NOT NULL DEFAULT (datetime('now')),
+            last_renewed_at TEXT,
+            expired_at      TEXT,
+            expire_reason   TEXT NOT NULL DEFAULT '',
+            deleted_at      TEXT,
+            delete_reason   TEXT NOT NULL DEFAULT ''
         );
+
+        CREATE INDEX IF NOT EXISTS idx_sub_logs_tg_status
+            ON subscription_logs(tg_id, status, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_sub_logs_status_expired
+            ON subscription_logs(status, expired_at);
 
         CREATE TABLE IF NOT EXISTS winback_logs (
             id          INTEGER PRIMARY KEY AUTOINCREMENT,
