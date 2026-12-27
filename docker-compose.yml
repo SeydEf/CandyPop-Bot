@@ -4,8 +4,22 @@ services:
     container_name: candypop_bot
     restart: unless-stopped
     network_mode: host
+    depends_on:
+      xray:
+        condition: service_started
+        required: false
     env_file:
       - .env
     volumes:
       - ./data:/app/data
+
+  xray:
+    image: ghcr.io/xtls/xray-core:latest
+    container_name: candypop_xray
+    restart: unless-stopped
+    network_mode: host
+    profiles: [xray]
+    command: ["run", "-c", "/usr/local/etc/xray/config.json"]
+    volumes:
+      - ./xray/config.json:/usr/local/etc/xray/config.json:ro
 

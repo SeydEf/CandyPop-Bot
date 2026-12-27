@@ -25,3 +25,4 @@ logs/
 AGENTS.md
 ruff.toml
 .agents/
+xray/
