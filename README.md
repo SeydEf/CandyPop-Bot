@@ -44,6 +44,7 @@
       - [2. Create and configure `.env`](#2-create-and-configure-env)
       - [3. Start the container](#3-start-the-container)
       - [4. Monitor logs](#4-monitor-logs)
+      - [Optional: Running with Xray Proxy (`xray` profile)](#optional-running-with-xray-proxy-xray-profile)
       - [Updating the bot:](#updating-the-bot)
     - [⚙️ Method 2: Native Virtualenv + Systemd](#️-method-2-native-virtualenv--systemd)
       - [1. Install system prerequisites](#1-install-system-prerequisites)
@@ -317,6 +318,16 @@ docker compose up -d --build
 ```bash
 docker compose logs -f
 ```
+
+#### Optional: Running with Xray Proxy (`xray` profile)
+If your server needs an Xray sidecar proxy to reach Telegram, `docker-compose.yml` includes an optional `xray` service (`ghcr.io/xtls/xray-core:latest`) under the `xray` profile (requires Docker Compose v2.20+):
+
+1. Create your Xray configuration at `./xray/config.json` *(the `xray/` directory is git-ignored so credentials and configs are never committed)*.
+2. Set `PROXY_URL` in `.env` to match your Xray local inbound (e.g., `PROXY_URL="socks5://127.0.0.1:10808"`).
+3. Start both `xray` and `bot`:
+   ```bash
+   docker compose --profile xray up -d --build
+   ```
 
 #### Updating the bot:
 ```bash
